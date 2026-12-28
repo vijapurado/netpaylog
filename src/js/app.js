@@ -1424,7 +1424,7 @@ function renderTaxesTab(logged) {
               <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-credits" class="input" min="0" step="100" data-tax-field="taxCredits" value="${tax.taxCredits}" /></div>
             </div>
 
-            <div class="field full">
+            <div class="field">
               <label for="tax-state">State Income Tax Rate <span class="field-hint">Florida = 0%</span></label>
               <div class="input-money has-suffix"><input type="number" id="tax-state" class="input" min="0" max="15" step="0.1" data-tax-field="stateTaxRate" value="${tax.stateTaxRate}" /><span class="suffix">%</span></div>
             </div>
