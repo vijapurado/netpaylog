@@ -249,7 +249,37 @@ console.log('Running NetPayLog tax engine & goal solver tests...\n');
   });
   assert.ok(goalWithDrip.exact > goalNoDiv.exact, 'Reinvested dividends must raise exact balancer shifts needed');
   assert.ok(goalWithDrip.netAtCeil >= 200000, 'Goal plan with DRIP must still meet $200k cash net');
-  console.log('✓ Brokerage dividends (0%/15%/20% stacking, non-qual ordinary, 3.8% NIIT, DRIP mode & goal solver) verified');
+
+  // Partial DRIP: $40k qual div with 37.5% taken as cash ($15k cash, $25k reinvested)
+  const partial = calculateTaxes({
+    grossIncome: 280000,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 40000, dividendCashPct: 37.5 },
+  });
+  approx(partial.cashDividends, 15000, 0.01, 'Partial DRIP cash dividends');
+  approx(partial.reinvestedDividends, 25000, 0.01, 'Partial DRIP reinvested dividends');
+  approx(partial.dividendTaxBill, 40000 * 0.15 + 40000 * 0.038, 0.01, '100% of dividends still taxed');
+  approx(partial.netTakeHome - base.netTakeHome, 15000 - partial.dividendTaxBill, 0.01, 'Cash net adds cash portion minus full tax bill');
+  approx(partial.totalKeepIncludingSavings - base.totalKeepIncludingSavings, 40000 - partial.dividendTaxBill, 0.01, 'Kept wealth includes both cash and reinvested divs');
+
+  const goalWithPartialCash = solveBalancerShifts({
+    targetNet: 200000,
+    counts: { oviedo: 20, osceola: 0, va: 20 },
+    balancerId: 'osceola',
+    facilities: DEFAULT_FACILITIES,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 40000, dividendCashPct: 50 },
+  });
+  const goalWithFullDrip40k = solveBalancerShifts({
+    targetNet: 200000,
+    counts: { oviedo: 20, osceola: 0, va: 20 },
+    balancerId: 'osceola',
+    facilities: DEFAULT_FACILITIES,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 40000, dividendCashPct: 0 },
+  });
+  assert.ok(goalWithPartialCash.exact < goalWithFullDrip40k.exact, 'Living off 50% of dividends must reduce shifts needed');
+  console.log('✓ Brokerage dividends (0%/15%/20% stacking, non-qual ordinary, 3.8% NIIT, partial DRIP & goal solver) verified');
 }
 
 console.log('\nAll tests passed!');

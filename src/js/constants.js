@@ -46,7 +46,8 @@ export const DEFAULT_TAX_SETTINGS = {
   otherHouseholdIncome: 0, // Interest, short-term capital gains (no FICA/SE tax)
   qualifiedDividends: 0, // Qualified brokerage dividends (0%/15%/20% LTCG brackets)
   nonQualifiedDividends: 0, // Non-qualified / ordinary dividends (ordinary brackets)
-  dividendsReinvested: true, // DRIP: counts for tax bill, NOT added to cash take-home
+  dividendsReinvested: true, // Legacy compat: true => 0% cash, false => 100% cash
+  dividendCashPct: 0, // 0..100% of dividends used as cash living income (rest reinvested via DRIP)
   useStandardDeduction: true,
   itemizedDeduction: 0,
   preTax401k: 0,

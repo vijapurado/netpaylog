@@ -985,9 +985,9 @@ function renderTaxSummaryCard(t, extraHtml = '') {
           t.totalDividends > 0
             ? `<div class="ledger-row">
                  <span class="ledger-label">
-                   <span>Brokerage Dividends<span class="ledger-sub">${t.dividendsReinvested ? 'Reinvested (DRIP) — tax bill only' : 'Paid in cash'} · est. tax ${usd(t.dividendTaxBill)}</span></span>
+                   <span>Brokerage Dividends<span class="ledger-sub">${t.reinvestedDividends <= 0 ? 'Paid in cash' : t.cashDividends <= 0 ? 'Reinvested (DRIP) — tax bill only' : `${usd(t.cashDividends)} cash · ${usd(t.reinvestedDividends)} DRIP`} · est. tax ${usd(t.dividendTaxBill)}</span></span>
                  </span>
-                 <span class="ledger-val" style="${t.dividendsReinvested ? 'color:var(--ink-muted)' : ''}">${usd(t.totalDividends)}</span>
+                 <span class="ledger-val" style="${t.cashDividends <= 0 ? 'color:var(--ink-muted)' : ''}">${usd(t.totalDividends)}</span>
                </div>`
             : ''
         }
@@ -1054,14 +1054,14 @@ function renderTaxSummaryCard(t, extraHtml = '') {
         <div class="ledger-row total">
           <span class="ledger-label">
             <span class="legend-dot" style="background:var(--accent);margin:0;"></span>
-            <span>Net Cash Take-Home<span class="ledger-sub">${usd(t.netMonthly)}/mo · ${usd(t.netBiweekly)} bi-weekly · Keep ${pct(t.effectiveTotalKeepRate, 1)}${t.dividendsReinvested && t.totalDividends > 0 ? ` · after ${usd(t.dividendTaxBill)} div. tax` : ''}</span></span>
+            <span>Net Cash Take-Home<span class="ledger-sub">${usd(t.netMonthly)}/mo · ${usd(t.netBiweekly)} bi-weekly · Keep ${pct(t.effectiveTotalKeepRate, 1)}${t.totalDividends > 0 ? (t.cashDividends <= 0 ? ` · after ${usd(t.dividendTaxBill)} div. tax` : t.reinvestedDividends > 0 ? ` · incl. ${usd(t.cashDividends)} div. cash` : '') : ''}</span></span>
           </span>
           <span class="ledger-val net">${usd(t.netTakeHome)}</span>
         </div>
         ${
-          t.retirementSavingsTotal > 0 || (t.dividendsReinvested && t.totalDividends > 0)
+          t.retirementSavingsTotal > 0 || t.reinvestedDividends > 0
             ? `<div class="ledger-row" style="border-bottom:none;padding-top:4px;font-size:12.5px;">
-                 <span class="ledger-label">Cash + Kept Investments${t.dividendsReinvested && t.totalDividends > 0 ? ' (incl. DRIP)' : ' (401k/HSA/Roth)'}</span>
+                 <span class="ledger-label">Cash + Kept Investments${t.reinvestedDividends > 0 ? ' (incl. DRIP)' : ' (401k/HSA/Roth)'}</span>
                  <span class="ledger-val" style="color:var(--accent-text)">${usd(t.totalKeepIncludingSavings)}</span>
                </div>`
             : ''
@@ -1381,7 +1381,7 @@ function renderCalendarTab() {
 
 /* ---------------- Tab 4: Tax & Deductions ---------------- */
 
-function renderTaxesTabSummaryInner(t) {
+function renderTaxesTabSummaryInner(t, goalSnap = null) {
   const isPlan = state.taxViewSource === 'plan';
   const sourceLabel = isPlan ? 'Goal plan' : 'Logged shifts';
   const slices = t.qualDivSlices || { zeroSlice: 0, fifteenSlice: 0, twentySlice: 0, topRate: 0 };
@@ -1426,11 +1426,16 @@ function renderTaxesTabSummaryInner(t) {
       `
       : '';
 
+  const targetNet = Number(state.settings.goal.targetNet) || 200000;
+  const goalLine = isPlan
+    ? `<span style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;color:var(--accent-text);background:var(--accent-soft, rgba(15,106,82,0.10));padding:2px 8px;border-radius:999px;margin:4px 0 3px;">Goal: ${usd(targetNet)} net${goalSnap ? ` · ${goalSnap.planTotalShifts} shifts (${(goalSnap.planTotalShifts / 12).toFixed(1)}/mo)` : ''}</span><br>`
+    : '';
+
   return `
     <div class="card-title-row" style="align-items:flex-start;margin-bottom:6px;gap:10px;">
       <div>
         <h2 class="card-title" style="margin-bottom:2px;">${state.taxYear} Federal Bracket Breakdown</h2>
-        <p class="card-desc">${sourceLabel} taxable income: <strong>${usd(t.taxableIncome)}</strong>${t.qualifiedDividends > 0 ? `<br><span style="font-size:12px;">Ordinary ${usd(t.ordinaryTaxable)} · Qual. div. ${usd(qualTaxed)}</span>` : ''}</p>
+        <p class="card-desc">${goalLine}${sourceLabel} taxable income: <strong>${usd(t.taxableIncome)}</strong>${t.qualifiedDividends > 0 ? `<br><span style="font-size:12px;">Ordinary ${usd(t.ordinaryTaxable)} · Qual. div. ${usd(qualTaxed)}</span>` : ''}</p>
       </div>
       <div class="segmented" role="group" aria-label="Tax calculation source" style="flex-shrink:0;">
         <button type="button" class="seg-btn ${!isPlan ? 'active' : ''}" data-tax-src="logged">Logged</button>
@@ -1476,7 +1481,7 @@ function renderTaxesTabSummaryInner(t) {
         <span class="ledger-val">−${usd(t.totalMedicare)}</span>
       </div>
       <div class="ledger-row total">
-        <span class="ledger-label">Projected Net Take-Home${t.dividendsReinvested && t.totalDividends > 0 ? `<span class="ledger-sub">After ${usd(t.dividendTaxBill)} reinvested div. tax bill</span>` : ''}</span>
+        <span class="ledger-label">Projected Net Take-Home${t.totalDividends > 0 ? `<span class="ledger-sub">${t.cashDividends <= 0 ? `After ${usd(t.dividendTaxBill)} reinvested div. tax bill` : t.reinvestedDividends > 0 ? `Incl. ${usd(t.cashDividends)} div. cash · ${usd(t.reinvestedDividends)} DRIP` : `Incl. ${usd(t.cashDividends)} div. cash (after ${usd(t.dividendTaxBill)} tax)`}</span>` : ''}</span>
         <span class="ledger-val net">${usd(t.netTakeHome)}</span>
       </div>
     </div>
@@ -1627,10 +1632,49 @@ function renderTaxesTab(logged, goalSnap) {
             </div>
 
             <div class="field full">
-              <label class="check-row">
-                <input type="checkbox" id="chk-div-reinvest" ${tax.dividendsReinvested !== false ? 'checked' : ''} />
-                <span>Dividends are <strong>reinvested (DRIP)</strong> — do not add them to cash take-home, only subtract their tax bill so my goal covers the IRS bill</span>
-              </label>
+              <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                <label for="rng-div-cash-pct" style="margin:0;">Live Off Dividend Income <span class="field-hint">(vs. DRIP reinvested)</span></label>
+                <span id="div-split-hint" class="field-hint tabular" style="font-size:12px;color:var(--accent-text);">
+                  ${
+                    t.totalDividends > 0
+                      ? t.cashDividends <= 0
+                        ? `100% reinvested (${usd(t.reinvestedDividends)} DRIP)`
+                        : t.reinvestedDividends <= 0
+                          ? `100% cash (${usd(t.cashDividends)} living income)`
+                          : `${usd(t.cashDividends)} cash · ${usd(t.reinvestedDividends)} DRIP`
+                      : '0% cash (all DRIP)'
+                  }
+                </span>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <input
+                  type="range"
+                  id="rng-div-cash-pct"
+                  class="range-input"
+                  style="flex:1;min-width:140px;background:linear-gradient(to right, var(--accent) 0%, var(--accent) ${t.dividendCashPct}%, var(--bg-subtle) ${t.dividendCashPct}%, var(--bg-subtle) 100%);"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value="${Math.round(t.dividendCashPct)}"
+                  aria-label="Percent of dividends used as cash living income"
+                />
+                <div class="input-money" style="width:128px;flex-shrink:0;">
+                  <span class="prefix">$</span>
+                  <input
+                    type="number"
+                    id="inp-div-cash-amt"
+                    class="input tabular"
+                    min="0"
+                    max="${Math.round(t.totalDividends)}"
+                    step="100"
+                    value="${Math.round(t.cashDividends)}"
+                    aria-label="Dividend dollars used to live on"
+                    ${t.totalDividends <= 0 ? 'disabled' : ''}
+                  />
+                </div>
+                <span id="div-cash-pct-label" class="field-hint tabular" style="min-width:44px;text-align:right;font-weight:600;">${Number(t.dividendCashPct.toFixed(1))}%</span>
+              </div>
+              <p class="field-hint" style="margin-top:5px;line-height:1.35;">100% of dividends are always taxed. Keep at <strong>0%</strong> for full DRIP (goal covers the IRS bill), or raise it to count part of your dividends toward your cash goal.</p>
             </div>
           </div>
         </section>
@@ -1704,7 +1748,7 @@ function renderTaxesTab(logged, goalSnap) {
 
       <div class="sticky-summary" style="display:flex;flex-direction:column;gap:20px;">
         <section class="surface card-pad" id="taxes-tab-summary">
-          ${renderTaxesTabSummaryInner(t)}
+          ${renderTaxesTabSummaryInner(t, goalSnap)}
         </section>
       </div>
     </div>
@@ -2497,41 +2541,84 @@ function bindEvents(logged, goalSnap) {
   });
 
   // Tax & Deductions form
+  const syncTaxTabSummary = (source = '') => {
+    const updatedStats = computeLoggedStats();
+    const updatedGoal = state.taxViewSource === 'plan' ? computeGoalSnapshot(updatedStats) : null;
+    const t = updatedGoal ? updatedGoal.taxPlan : updatedStats.taxAll;
+    const ctcHint = document.getElementById('ctc-live-hint');
+    if (ctcHint) {
+      ctcHint.textContent =
+        t.numKids > 0
+          ? `${usd(t.childTaxCredit)} credit${t.ctcPhaseoutReduction > 0 ? ` (−${usd(t.ctcPhaseoutReduction)} phase-out)` : ''}`
+          : `${usd(t.ctcPerChild)}/child`;
+    }
+    const divHint = document.getElementById('div-tax-hint');
+    if (divHint) {
+      divHint.innerHTML =
+        t.totalDividends > 0
+          ? `Est. tax bill: <strong>${usd(t.dividendTaxBill)}</strong>${t.niitOnDividends > 0 ? ` (incl. ${usd(t.niitOnDividends)} NIIT)` : ''}`
+          : '0%/15%/20% + 3.8% NIIT > $250k';
+    }
+    const splitHint = document.getElementById('div-split-hint');
+    if (splitHint) {
+      splitHint.textContent =
+        t.totalDividends > 0
+          ? t.cashDividends <= 0
+            ? `100% reinvested (${usd(t.reinvestedDividends)} DRIP)`
+            : t.reinvestedDividends <= 0
+              ? `100% cash (${usd(t.cashDividends)} living income)`
+              : `${usd(t.cashDividends)} cash · ${usd(t.reinvestedDividends)} DRIP`
+          : '0% cash (all DRIP)';
+    }
+    const rng = document.getElementById('rng-div-cash-pct');
+    if (rng) {
+      if (source !== 'range') rng.value = Math.round(t.dividendCashPct);
+      rng.style.background = `linear-gradient(to right, var(--accent) 0%, var(--accent) ${t.dividendCashPct}%, var(--bg-subtle) ${t.dividendCashPct}%, var(--bg-subtle) 100%)`;
+    }
+    const amtInp = document.getElementById('inp-div-cash-amt');
+    if (amtInp) {
+      amtInp.max = String(Math.round(t.totalDividends));
+      amtInp.disabled = t.totalDividends <= 0;
+      if (source !== 'amt') amtInp.value = String(Math.round(t.cashDividends));
+    }
+    const pctLabel = document.getElementById('div-cash-pct-label');
+    if (pctLabel) {
+      pctLabel.textContent = `${Number(t.dividendCashPct.toFixed(1))}%`;
+    }
+    const box = document.getElementById('taxes-tab-summary');
+    if (box) {
+      box.innerHTML = renderTaxesTabSummaryInner(t, updatedGoal);
+      bindTaxSourceButtons();
+    }
+  };
+
   document.querySelectorAll('[data-tax-field]').forEach((inp) => {
     inp.addEventListener('input', () => {
       const field = inp.dataset.taxField;
       state.settings.tax[field] = Math.max(0, Number(inp.value) || 0);
       scheduleSaveSettings();
-      // Update sticky bracket summary in place without losing focus
-      const updatedStats = computeLoggedStats();
-      const updatedGoal = state.taxViewSource === 'plan' ? computeGoalSnapshot(updatedStats) : null;
-      const t = updatedGoal ? updatedGoal.taxPlan : updatedStats.taxAll;
-      const ctcHint = document.getElementById('ctc-live-hint');
-      if (ctcHint) {
-        ctcHint.textContent =
-          t.numKids > 0
-            ? `${usd(t.childTaxCredit)} credit${t.ctcPhaseoutReduction > 0 ? ` (−${usd(t.ctcPhaseoutReduction)} phase-out)` : ''}`
-            : `${usd(t.ctcPerChild)}/child`;
-      }
-      const divHint = document.getElementById('div-tax-hint');
-      if (divHint) {
-        divHint.innerHTML =
-          t.totalDividends > 0
-            ? `Est. tax bill: <strong>${usd(t.dividendTaxBill)}</strong>${t.niitOnDividends > 0 ? ` (incl. ${usd(t.niitOnDividends)} NIIT)` : ''}`
-            : '0%/15%/20% + 3.8% NIIT > $250k';
-      }
-      const box = document.getElementById('taxes-tab-summary');
-      if (box) {
-        box.innerHTML = renderTaxesTabSummaryInner(t);
-        bindTaxSourceButtons();
-      }
+      syncTaxTabSummary('field');
     });
   });
 
-  document.getElementById('chk-div-reinvest')?.addEventListener('change', (e) => {
-    state.settings.tax.dividendsReinvested = e.target.checked;
+  document.getElementById('rng-div-cash-pct')?.addEventListener('input', (e) => {
+    const p = Math.min(100, Math.max(0, Number(e.target.value) || 0));
+    state.settings.tax.dividendCashPct = p;
+    state.settings.tax.dividendsReinvested = p === 0;
     scheduleSaveSettings();
-    render();
+    syncTaxTabSummary('range');
+  });
+
+  document.getElementById('inp-div-cash-amt')?.addEventListener('input', (e) => {
+    const total =
+      Math.max(0, Number(state.settings.tax.qualifiedDividends) || 0) +
+      Math.max(0, Number(state.settings.tax.nonQualifiedDividends) || 0);
+    const amt = Math.max(0, Math.min(total, Number(e.target.value) || 0));
+    const p = total > 0 ? Math.round((amt / total) * 10000) / 100 : 0;
+    state.settings.tax.dividendCashPct = p;
+    state.settings.tax.dividendsReinvested = p === 0;
+    scheduleSaveSettings();
+    syncTaxTabSummary('amt');
   });
 
   document.getElementById('chk-std-ded')?.addEventListener('change', (e) => {

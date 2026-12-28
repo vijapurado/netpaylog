@@ -262,7 +262,16 @@ export function calculateTaxes({
   const qualifiedDividends = clampNonNeg(taxSettings.qualifiedDividends);
   const nonQualifiedDividends = clampNonNeg(taxSettings.nonQualifiedDividends);
   const totalDividends = qualifiedDividends + nonQualifiedDividends;
-  const dividendsReinvested = taxSettings.dividendsReinvested !== false;
+  const rawCashPct = taxSettings.dividendCashPct;
+  const dividendCashPct =
+    rawCashPct !== null && rawCashPct !== undefined && rawCashPct !== '' && Number.isFinite(Number(rawCashPct))
+      ? Math.min(100, Math.max(0, Number(rawCashPct)))
+      : taxSettings.dividendsReinvested === false
+        ? 100
+        : 0;
+  const cashDividends = totalDividends * (dividendCashPct / 100);
+  const reinvestedDividends = totalDividends - cashDividends;
+  const dividendsReinvested = totalDividends > 0 ? dividendCashPct === 0 : taxSettings.dividendsReinvested !== false;
 
   // Primary earner pre-tax deductions
   const preTax401k = clampNonNeg(taxSettings.preTax401k);
@@ -285,9 +294,7 @@ export function calculateTaxes({
   const postTaxTotal = postTaxRoth + postTaxOther;
 
   const householdGross = primaryGross + spouseGross + otherIncome + totalDividends;
-  const cashGross = dividendsReinvested
-    ? primaryGross + spouseGross + otherIncome
-    : householdGross;
+  const cashGross = primaryGross + spouseGross + otherIncome + cashDividends;
 
   const primaryFederalWages = Math.max(0, primaryGross - primaryPreTaxTotal);
   const spouseFederalWages = Math.max(0, spouseGross - spousePreTax);
@@ -392,6 +399,9 @@ export function calculateTaxes({
     qualifiedDividends,
     nonQualifiedDividends,
     totalDividends,
+    dividendCashPct,
+    cashDividends,
+    reinvestedDividends,
     dividendsReinvested,
     cashGross,
     householdGross,
@@ -451,6 +461,6 @@ export function calculateTaxes({
     // Wealth kept includes retirement contributions + reinvested dividends
     retirementSavingsTotal: preTax401k + preTaxHsa + preTaxOther + postTaxRoth,
     totalKeepIncludingSavings:
-      netTakeHome + preTax401k + preTaxHsa + preTaxOther + postTaxRoth + (dividendsReinvested ? totalDividends : 0),
+      netTakeHome + preTax401k + preTaxHsa + preTaxOther + postTaxRoth + reinvestedDividends,
   };
 }
