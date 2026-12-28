@@ -9,10 +9,14 @@
  * 5. Static asset serving via env.ASSETS (SPA fallback handled by wrangler.jsonc)
  */
 
+import { parseIcsEvents, matchEventToFacility, formatDateInTz } from './icsParser.js';
+
 const SESSION_COOKIE = 'netpaylog_session';
 const OAUTH_STATE_COOKIE = 'netpaylog_oauth_state';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 const OAUTH_COOKIE_TTL_SECONDS = 60 * 10; // 10 minutes
+const CALENDAR_CONFIG_YEAR = 0; // Stored in existing settings table (no D1 migration needed!)
+const MAX_ICS_BYTES = 3 * 1024 * 1024; // 3 MB safety limit
 
 export default {
   async fetch(request, env, ctx) {
@@ -82,6 +86,18 @@ export default {
         }
         if (pathname === '/api/export' && request.method === 'GET') {
           return await handleExport(env, session);
+        }
+        if (pathname === '/api/calendar/config' && request.method === 'GET') {
+          return await handleGetCalendarConfig(env, session);
+        }
+        if (pathname === '/api/calendar/config' && request.method === 'PUT') {
+          return await handleSaveCalendarConfig(request, env, session);
+        }
+        if (pathname === '/api/calendar/sync' && request.method === 'POST') {
+          return await handleCalendarSync(request, env, session);
+        }
+        if (pathname === '/api/calendar/import-ics' && request.method === 'POST') {
+          return await handleImportIcs(request, env, session);
         }
 
         return jsonResponse({ error: 'Not found' }, 404);
@@ -759,3 +775,445 @@ async function handleExport(env, session) {
     { 'Content-Disposition': `attachment; filename="netpaylog-backup-${new Date().toISOString().slice(0, 10)}.json"` }
   );
 }
+
+/* ---------------- Calendar Sync (.ics: Google Calendar, VA, HCA/Qgenda) ---------------- */
+
+const DEFAULT_CALENDAR_FACILITIES = [
+  { id: 'oviedo', name: 'Oviedo Free Standing ER', hourlyRate: 202.5, shiftHours: 12 },
+  { id: 'osceola', name: 'Osceola Free Standing ER', hourlyRate: 235.0, shiftHours: 12 },
+  { id: 'va', name: 'VA Fee Basis', hourlyRate: 265.0, shiftHours: 10 },
+];
+
+function sanitizeFeedUrl(rawUrl) {
+  let u = String(rawUrl || '').trim();
+  if (!u) return { error: 'Feed URL is required' };
+  if (u.toLowerCase().startsWith('webcal://')) {
+    u = 'https://' + u.slice('webcal://'.length);
+  }
+  let parsed;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return { error: 'Invalid calendar URL' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { error: 'Only https:// (or webcal://) calendar URLs are supported' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    host === '::1' ||
+    host === '[::1]'
+  ) {
+    return { error: 'Private or local addresses are not allowed' };
+  }
+  return { url: parsed.toString() };
+}
+
+async function shortHexHash(input, len = 16) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+  return hex.slice(0, len);
+}
+
+async function loadCalendarConfig(env, email) {
+  const row = await env.DB.prepare(
+    'SELECT payload, updated_at FROM settings WHERE user_email = ? AND tax_year = ?'
+  )
+    .bind(email, CALENDAR_CONFIG_YEAR)
+    .first();
+
+  if (!row || !row.payload) {
+    return { feeds: [], rules: [], lastSyncedAt: null };
+  }
+  try {
+    const parsed = JSON.parse(row.payload);
+    return {
+      feeds: Array.isArray(parsed.feeds) ? parsed.feeds : [],
+      rules: Array.isArray(parsed.rules) ? parsed.rules : [],
+      lastSyncedAt: parsed.lastSyncedAt || null,
+    };
+  } catch {
+    return { feeds: [], rules: [], lastSyncedAt: null };
+  }
+}
+
+async function saveCalendarConfig(env, email, config) {
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO settings (user_email, tax_year, payload, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_email, tax_year) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`
+  )
+    .bind(email, CALENDAR_CONFIG_YEAR, JSON.stringify(config), now)
+    .run();
+}
+
+async function loadUserFacilities(env, email, year) {
+  const row = await env.DB.prepare(
+    'SELECT payload FROM settings WHERE user_email = ? AND tax_year = ?'
+  )
+    .bind(email, year)
+    .first();
+  if (row?.payload) {
+    try {
+      const parsed = JSON.parse(row.payload);
+      if (Array.isArray(parsed.facilities) && parsed.facilities.length > 0) {
+        return parsed.facilities;
+      }
+    } catch {}
+  }
+  return DEFAULT_CALENDAR_FACILITIES;
+}
+
+function validateCalendarConfig(body) {
+  if (!body || typeof body !== 'object') return { error: 'Invalid config body' };
+  const rawFeeds = Array.isArray(body.feeds) ? body.feeds.slice(0, 12) : [];
+  const rawRules = Array.isArray(body.rules) ? body.rules.slice(0, 200) : [];
+
+  const feeds = [];
+  for (const f of rawFeeds) {
+    const { error, url } = sanitizeFeedUrl(f.url);
+    if (error) return { error: `Feed "${f.label || 'Calendar'}": ${error}` };
+    feeds.push({
+      id: String(f.id || crypto.randomUUID()).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || crypto.randomUUID().slice(0, 12),
+      label: String(f.label || 'Calendar Feed').trim().slice(0, 80),
+      url,
+      enabled: f.enabled !== false,
+      defaultFacilityId: String(f.defaultFacilityId || 'auto').trim().slice(0, 40),
+      hoursMode: f.hoursMode === 'event' ? 'event' : 'facility',
+      useBuiltinHints: f.useBuiltinHints !== false,
+    });
+  }
+
+  const rules = [];
+  for (const r of rawRules) {
+    const pattern = String(r.pattern || '').trim().slice(0, 140);
+    if (!pattern) continue;
+    const facilityId = String(r.facilityId || '').trim().slice(0, 40);
+    if (!facilityId) continue;
+    rules.push({
+      id: String(r.id || crypto.randomUUID()).slice(0, 40),
+      pattern,
+      facilityId,
+      matchType: r.matchType === 'exact' ? 'exact' : 'contains',
+      matchField: r.matchField === 'summary_only' ? 'summary_only' : 'summary_and_location',
+    });
+  }
+
+  return { value: { feeds, rules } };
+}
+
+async function handleGetCalendarConfig(env, session) {
+  const cfg = await loadCalendarConfig(env, session.email);
+  return jsonResponse(cfg);
+}
+
+async function handleSaveCalendarConfig(request, env, session) {
+  const body = await request.json().catch(() => null);
+  const { error, value } = validateCalendarConfig(body);
+  if (error) return jsonResponse({ error }, 400);
+  const prev = await loadCalendarConfig(env, session.email);
+  const next = { ...value, lastSyncedAt: prev.lastSyncedAt || null };
+  await saveCalendarConfig(env, session.email, next);
+  return jsonResponse(next);
+}
+
+async function applyParsedEventsToDb({
+  env,
+  session,
+  year,
+  feedKey,
+  feedLabel,
+  hoursMode,
+  defaultFacilityId,
+  useBuiltinHints,
+  rules,
+  facilities,
+  rawIcsText,
+  pruneMissing,
+}) {
+  if (!String(rawIcsText || '').includes('BEGIN:VCALENDAR')) {
+    throw new Error('Response is not a valid iCalendar (.ics) file');
+  }
+
+  const events = parseIcsEvents(rawIcsText).filter((ev) => ev.year === year);
+  const todayEt = formatDateInTz(new Date(), 'America/New_York');
+  const facMap = new Map(facilities.map((f) => [f.id, f]));
+  const feedPrefix = `cal_${await shortHexHash(feedKey, 10)}_`;
+  const now = Date.now();
+
+  const stmts = [];
+  const activeIds = new Set();
+  const unmatchedMap = new Map();
+  let matchedCount = 0;
+  let ignoredCount = 0;
+
+  for (const ev of events) {
+    const match = matchEventToFacility(ev, {
+      rules,
+      feedDefaultFacilityId: defaultFacilityId,
+      useBuiltinHints,
+    });
+
+    if (match.action === 'ignore') {
+      ignoredCount += 1;
+      continue;
+    }
+    if (match.action === 'unmatched') {
+      const key = ev.summary.trim() || '(Untitled Event)';
+      const existing = unmatchedMap.get(key) || {
+        title: key,
+        count: 0,
+        sampleDate: ev.shiftDate,
+        sampleHours: ev.durationHours,
+        feedLabel,
+      };
+      existing.count += 1;
+      unmatchedMap.set(key, existing);
+      continue;
+    }
+
+    const fac = facMap.get(match.facilityId);
+    if (!fac) continue;
+
+    const uidHash = await shortHexHash(ev.uid, 16);
+    const shiftId = `${feedPrefix}${uidHash}`;
+    activeIds.add(shiftId);
+
+    const hours =
+      hoursMode === 'event' && ev.durationHours && ev.durationHours > 0
+        ? ev.durationHours
+        : Number(fac.shiftHours) || 12;
+    const status = ev.shiftDate < todayEt ? 'completed' : 'scheduled';
+    const noteBase = `${ev.summary}${feedLabel ? ` (${feedLabel})` : ''}`.slice(0, 380);
+
+    stmts.push(
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO shifts
+         (id, user_email, tax_year, facility_id, shift_date, hours, hourly_rate, status, differential, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        shiftId,
+        session.email,
+        year,
+        fac.id,
+        ev.shiftDate,
+        hours,
+        Number(fac.hourlyRate) || 0,
+        status,
+        0,
+        noteBase,
+        now,
+        now
+      )
+    );
+    matchedCount += 1;
+  }
+
+  // Execute upserts in chunks of 80 for D1 batch limits
+  for (let i = 0; i < stmts.length; i += 80) {
+    await env.DB.batch(stmts.slice(i, i + 80));
+  }
+
+  // Optionally prune removed/cancelled calendar shifts belonging strictly to this feed & year
+  let prunedCount = 0;
+  if (pruneMissing) {
+    const existingRes = await env.DB.prepare(
+      'SELECT id FROM shifts WHERE user_email = ? AND tax_year = ? AND id LIKE ?'
+    )
+      .bind(session.email, year, `${feedPrefix}%`)
+      .all();
+
+    const toDelete = (existingRes.results || [])
+      .map((r) => r.id)
+      .filter((id) => !activeIds.has(id));
+
+    for (let i = 0; i < toDelete.length; i += 80) {
+      const chunk = toDelete.slice(i, i + 80);
+      await env.DB.batch(
+        chunk.map((id) =>
+          env.DB.prepare('DELETE FROM shifts WHERE id = ? AND user_email = ?').bind(id, session.email)
+        )
+      );
+      prunedCount += chunk.length;
+    }
+  }
+
+  return {
+    totalEventsInYear: events.length,
+    matchedCount,
+    ignoredCount,
+    prunedCount,
+    unmatched: Array.from(unmatchedMap.values()),
+  };
+}
+
+async function handleCalendarSync(request, env, session) {
+  const body = await request.json().catch(() => ({}));
+  const year = body.year === 2027 ? 2027 : 2026;
+  const cfg = await loadCalendarConfig(env, session.email);
+  const enabledFeeds = cfg.feeds.filter((f) => f.enabled !== false);
+
+  if (enabledFeeds.length === 0) {
+    return jsonResponse({ error: 'No calendar feeds configured yet. Add an .ics URL first.' }, 400);
+  }
+
+  const facilities = await loadUserFacilities(env, session.email, year);
+  const unmatchedMerged = new Map();
+  const feedReports = [];
+  let totalMatched = 0;
+  let totalIgnored = 0;
+  let totalPruned = 0;
+
+  for (const feed of enabledFeeds) {
+    const check = sanitizeFeedUrl(feed.url);
+    if (check.error) {
+      feedReports.push({ id: feed.id, label: feed.label, ok: false, error: check.error });
+      continue;
+    }
+
+    try {
+      const res = await fetch(check.url, {
+        headers: { 'User-Agent': 'NetPayLog/1.0 CalendarSync' },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) {
+        feedReports.push({ id: feed.id, label: feed.label, ok: false, error: `HTTP ${res.status} fetching feed` });
+        continue;
+      }
+
+      const rawText = await res.text();
+      if (rawText.length > MAX_ICS_BYTES) {
+        feedReports.push({ id: feed.id, label: feed.label, ok: false, error: 'Feed exceeds 3 MB limit' });
+        continue;
+      }
+
+      const report = await applyParsedEventsToDb({
+        env,
+        session,
+        year,
+        feedKey: feed.id,
+        feedLabel: feed.label,
+        hoursMode: feed.hoursMode,
+        defaultFacilityId: feed.defaultFacilityId,
+        useBuiltinHints: feed.useBuiltinHints,
+        rules: cfg.rules,
+        facilities,
+        rawIcsText: rawText,
+        pruneMissing: true,
+      });
+
+      totalMatched += report.matchedCount;
+      totalIgnored += report.ignoredCount;
+      totalPruned += report.prunedCount;
+
+      for (const u of report.unmatched) {
+        const key = u.title;
+        const prev = unmatchedMerged.get(key);
+        if (prev) prev.count += u.count;
+        else unmatchedMerged.set(key, { ...u });
+      }
+
+      feedReports.push({
+        id: feed.id,
+        label: feed.label,
+        ok: true,
+        totalEvents: report.totalEventsInYear,
+        matched: report.matchedCount,
+        ignored: report.ignoredCount,
+        pruned: report.prunedCount,
+        unmatchedCount: report.unmatched.reduce((a, b) => a + b.count, 0),
+      });
+    } catch (err) {
+      feedReports.push({
+        id: feed.id,
+        label: feed.label,
+        ok: false,
+        error: err?.message || 'Failed to fetch calendar feed',
+      });
+    }
+  }
+
+  cfg.lastSyncedAt = new Date().toISOString();
+  await saveCalendarConfig(env, session.email, cfg);
+
+  const shiftsRes = await env.DB.prepare(
+    `SELECT id, tax_year, facility_id, shift_date, hours, hourly_rate, status, differential, notes, created_at, updated_at
+     FROM shifts WHERE user_email = ? AND tax_year = ?
+     ORDER BY shift_date ASC, created_at ASC`
+  )
+    .bind(session.email, year)
+    .all();
+
+  return jsonResponse({
+    year,
+    totalMatched,
+    totalIgnored,
+    totalPruned,
+    lastSyncedAt: cfg.lastSyncedAt,
+    feedReports,
+    unmatchedTitles: Array.from(unmatchedMerged.values()).sort((a, b) => b.count - a.count),
+    shifts: (shiftsRes.results || []).map(mapShiftRow),
+  });
+}
+
+async function handleImportIcs(request, env, session) {
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body.icsText !== 'string') {
+    return jsonResponse({ error: 'Missing .ics file content' }, 400);
+  }
+  if (body.icsText.length > MAX_ICS_BYTES) {
+    return jsonResponse({ error: '.ics file exceeds 3 MB limit' }, 400);
+  }
+
+  const year = body.year === 2027 ? 2027 : 2026;
+  const label = String(body.label || 'Uploaded .ics').trim().slice(0, 80);
+  const cfg = await loadCalendarConfig(env, session.email);
+  const facilities = await loadUserFacilities(env, session.email, year);
+
+  try {
+    const report = await applyParsedEventsToDb({
+      env,
+      session,
+      year,
+      feedKey: `upload_${label.toLowerCase()}`,
+      feedLabel: label,
+      hoursMode: body.hoursMode === 'event' ? 'event' : 'facility',
+      defaultFacilityId: String(body.defaultFacilityId || 'auto'),
+      useBuiltinHints: true,
+      rules: cfg.rules,
+      facilities,
+      rawIcsText: body.icsText,
+      pruneMissing: false,
+    });
+
+    const shiftsRes = await env.DB.prepare(
+      `SELECT id, tax_year, facility_id, shift_date, hours, hourly_rate, status, differential, notes, created_at, updated_at
+       FROM shifts WHERE user_email = ? AND tax_year = ?
+       ORDER BY shift_date ASC, created_at ASC`
+    )
+      .bind(session.email, year)
+      .all();
+
+    return jsonResponse({
+      year,
+      totalMatched: report.matchedCount,
+      totalIgnored: report.ignoredCount,
+      unmatchedTitles: report.unmatched.sort((a, b) => b.count - a.count),
+      shifts: (shiftsRes.results || []).map(mapShiftRow),
+    });
+  } catch (err) {
+    return jsonResponse({ error: err?.message || 'Could not parse .ics file' }, 400);
+  }
+}
+

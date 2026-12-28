@@ -317,4 +317,61 @@ export class DataClient {
       window.location.reload();
     }
   }
+
+  async getCalendarConfig() {
+    if (this.mode === 'remote') {
+      const res = await fetch('/api/calendar/config', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error('Failed to load calendar settings');
+      return res.json();
+    }
+    return readJson(`${LS_PREFIX}calendar_cfg`, { feeds: [], rules: [], lastSyncedAt: null });
+  }
+
+  async saveCalendarConfig(config) {
+    if (this.mode === 'remote') {
+      const res = await fetch('/api/calendar/config', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Failed to save calendar config');
+      }
+      return res.json();
+    }
+    writeJson(`${LS_PREFIX}calendar_cfg`, config);
+    return config;
+  }
+
+  async syncCalendars(year) {
+    if (this.mode !== 'remote') {
+      throw new Error('Live .ics URL fetching requires your deployed Cloudflare Pages site (upload an .ics file to test locally).');
+    }
+    const res = await fetch('/api/calendar/sync', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ year }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Calendar sync failed');
+    return data;
+  }
+
+  async importIcsText(payload) {
+    if (this.mode !== 'remote') {
+      throw new Error('Server-side .ics import runs on your deployed Cloudflare Pages site.');
+    }
+    const res = await fetch('/api/calendar/import-ics', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '.ics import failed');
+    return data;
+  }
 }

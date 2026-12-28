@@ -1832,3 +1832,124 @@ button {
     grid-column: 2 / -1;
   }
 }
+
+/* ---------------- Calendar Sync Modal ---------------- */
+
+.modal.modal-wide {
+  max-width: 680px;
+}
+
+.sync-section {
+  margin-bottom: 20px;
+}
+
+.sync-section:last-child {
+  margin-bottom: 0;
+}
+
+.sync-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.sync-feed-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 13px 14px;
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.sync-feed-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.sync-feed-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.unmatched-box {
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  background: var(--warn-soft);
+  border-radius: var(--radius-md);
+  padding: 14px;
+}
+
+.unmatched-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 18%, transparent);
+}
+
+.unmatched-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.unmatched-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.unmatched-meta {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rule-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.sync-report-line {
+  font-size: 12.5px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sync-report-line.err {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  color: var(--danger);
+}
+
+@media (max-width: 600px) {
+  .sync-feed-row,
+  .unmatched-row,
+  .rule-row {
+    grid-template-columns: 1fr;
+  }
+}

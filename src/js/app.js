@@ -36,7 +36,10 @@ const state = {
   },
   calMonth: new Date().getMonth(), // 0..11
   menuOpen: false,
-  modal: null, // { type: 'shift'|'batch'|'confirm-clear', data }
+  modal: null, // { type: 'shift'|'batch'|'calendar-sync', data }
+  calendarConfig: { feeds: [], rules: [], lastSyncedAt: null },
+  syncBusy: false,
+  syncReport: null,
   theme: localStorage.getItem('netpaylog_theme') || 'light',
 };
 
@@ -325,12 +328,34 @@ async function init() {
   await loadYear(state.taxYear);
   state.ready = true;
   render();
+
+  // Load calendar config (and quietly auto-sync if the user has enabled feeds)
+  client
+    .getCalendarConfig()
+    .then(async (cfg) => {
+      state.calendarConfig = cfg || { feeds: [], rules: [], lastSyncedAt: null };
+      const hasEnabled =
+        client.mode === 'remote' &&
+        (state.calendarConfig.feeds || []).some((f) => f.enabled !== false);
+      if (hasEnabled) {
+        const report = await client.syncCalendars(state.taxYear);
+        state.shifts = report.shifts;
+        state.syncReport = report;
+        state.calendarConfig.lastSyncedAt = report.lastSyncedAt;
+        if (report.totalMatched > 0) {
+          toast(`Synced ${report.totalMatched} shifts from calendar`);
+        }
+        render();
+      }
+    })
+    .catch(() => {});
 }
 
 /* ---------------- Rendering: Icons ---------------- */
 
 const ICONS = {
   plus: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+  sync: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`,
   sun: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`,
   moon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`,
   trash: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>`,
@@ -541,6 +566,7 @@ function renderOverviewTab(logged, goalSnap) {
         <p class="page-subtitle">Married Filing Jointly · ${state.settings.tax.stateTaxRate > 0 ? `${state.settings.tax.stateTaxRate}% state tax` : 'Florida (0% state tax)'} · Live IRS ${state.taxYear} brackets</p>
       </div>
       <div class="head-actions">
+        <button type="button" class="btn" id="btn-open-sync">${ICONS.sync} Sync Calendars</button>
         <button type="button" class="btn" id="btn-open-batch">Batch Add Shifts</button>
         <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
       </div>
@@ -1172,6 +1198,7 @@ function renderCalendarTab() {
         <p class="page-subtitle">Click any date to log a shift · Solid badge = completed · Dashed = scheduled</p>
       </div>
       <div class="head-actions">
+        <button type="button" class="btn" id="btn-open-sync">${ICONS.sync} Sync Calendars</button>
         <button type="button" class="btn" id="btn-open-batch">Batch Add</button>
         <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
       </div>
@@ -1546,6 +1573,201 @@ function renderModal() {
               <button type="submit" class="btn btn-primary">Add Shifts</button>
             </div>
           </form>
+        </div>
+      </div>
+    `;
+  }
+
+  if (type === 'calendar-sync') {
+    const cfg = state.calendarConfig || { feeds: [], rules: [], lastSyncedAt: null };
+    const facilities = state.settings.facilities;
+    const report = state.syncReport;
+    const unmatched = report?.unmatchedTitles || [];
+    const lastSyncText = cfg.lastSyncedAt
+      ? `Last synced ${new Date(cfg.lastSyncedAt).toLocaleString()}`
+      : 'Not synced yet';
+
+    const facOptionsHtml = (selectedVal, includeAuto = false, includeIgnore = false) => {
+      const parts = [];
+      if (includeAuto) {
+        parts.push(`<option value="auto" ${selectedVal === 'auto' ? 'selected' : ''}>Use matching rules (HCA / Qgenda)</option>`);
+      }
+      if (includeIgnore) {
+        parts.push(`<option value="" ${!selectedVal ? 'selected' : ''}>— Choose —</option>`);
+      }
+      for (const f of facilities) {
+        parts.push(`<option value="${f.id}" ${selectedVal === f.id ? 'selected' : ''}>${esc(f.name)}</option>`);
+      }
+      if (includeIgnore) {
+        parts.push(`<option value="ignore" ${selectedVal === 'ignore' ? 'selected' : ''}>Ignore this title</option>`);
+      }
+      return parts.join('');
+    };
+
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title" id="modal-title">Calendar Sync (Google / VA / Qgenda)</h2>
+              <p class="card-desc">${esc(lastSyncText)} · Syncs ${state.taxYear} shifts automatically on load</p>
+            </div>
+            <button type="button" class="icon-btn" id="modal-close" aria-label="Close">${ICONS.x}</button>
+          </div>
+          <div class="modal-body">
+            <div class="sync-section">
+              <div class="sync-section-head">
+                <div>
+                  <h3 class="card-title" style="font-size:14.5px;">Calendar Feeds (.ics URL)</h3>
+                  <p class="card-desc">In Google Calendar: <strong>Settings → your calendar → Integrate calendar → Secret address in iCal format</strong>. Direct Qgenda <code>webcal://</code> or <code>https://</code> links work too.</p>
+                </div>
+                <button type="button" class="btn btn-sm" id="btn-add-feed">${ICONS.plus} Add Feed</button>
+              </div>
+
+              ${
+                cfg.feeds.length === 0
+                  ? `<div class="notice info" style="margin-bottom:0;font-size:12.5px;">
+                       <span>Add one feed for your <strong>VA calendar</strong> (set Default Facility to <em>VA Fee Basis</em>) and one for your <strong>HCA / Qgenda calendar</strong> (leave on <em>Use matching rules</em> so you can map cryptic shift codes in one click!).</span>
+                     </div>`
+                  : cfg.feeds
+                      .map(
+                        (feed, idx) => `
+                          <div class="sync-feed-card" data-feed-idx="${idx}">
+                            <div class="sync-feed-row">
+                              <div class="field">
+                                <label>Feed Label</label>
+                                <input type="text" class="input" data-feed-label="${idx}" placeholder="e.g. VA Calendar or HCA / Qgenda" value="${esc(feed.label || '')}" />
+                              </div>
+                              <div class="field">
+                                <label>Default Facility</label>
+                                <select class="select" data-feed-fac="${idx}">
+                                  ${facOptionsHtml(feed.defaultFacilityId || 'auto', true, false)}
+                                </select>
+                              </div>
+                            </div>
+                            <div class="field">
+                              <label>Secret iCal (.ics) URL</label>
+                              <input type="url" class="input" data-feed-url="${idx}" placeholder="https://calendar.google.com/calendar/ical/.../basic.ics" value="${esc(feed.url || '')}" />
+                            </div>
+                            <div class="sync-feed-actions">
+                              <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+                                <label class="check-row" style="font-size:12px;">
+                                  <input type="checkbox" data-feed-enabled="${idx}" ${feed.enabled !== false ? 'checked' : ''} />
+                                  <span>Enabled</span>
+                                </label>
+                                <select class="select" style="padding:4px 8px;font-size:12px;" data-feed-hours="${idx}" title="How to set shift length">
+                                  <option value="facility" ${feed.hoursMode !== 'event' ? 'selected' : ''}>Hours: Facility default (12h / 12h / 10h)</option>
+                                  <option value="event" ${feed.hoursMode === 'event' ? 'selected' : ''}>Hours: Event duration from calendar</option>
+                                </select>
+                              </div>
+                              <button type="button" class="btn-danger-ghost btn-sm" data-del-feed="${idx}" style="color:var(--danger);display:inline-flex;align-items:center;gap:4px;">${ICONS.trash} Remove</button>
+                            </div>
+                          </div>
+                        `
+                      )
+                      .join('')
+              }
+            </div>
+
+            ${
+              report?.feedReports?.length
+                ? `<div class="sync-section">
+                     <h3 class="card-title" style="font-size:14px;margin-bottom:8px;">Latest Sync Report (${report.year})</h3>
+                     ${report.feedReports
+                       .map((fr) =>
+                         fr.ok
+                           ? `<div class="sync-report-line">
+                                <span><strong>${esc(fr.label)}</strong></span>
+                                <span class="tabular">${fr.matched} synced · ${fr.ignored} ignored · ${fr.unmatchedCount} unmapped</span>
+                              </div>`
+                           : `<div class="sync-report-line err">
+                                <span><strong>${esc(fr.label)}</strong></span>
+                                <span>${esc(fr.error)}</span>
+                              </div>`
+                       )
+                       .join('')}
+                   </div>`
+                : ''
+            }
+
+            ${
+              unmatched.length > 0
+                ? `<div class="sync-section unmatched-box">
+                     <div class="sync-section-head">
+                       <div>
+                         <h3 class="card-title" style="font-size:14.5px;">Map Unrecognized Event Titles (${unmatched.length})</h3>
+                         <p class="card-desc">Choose what each Qgenda/calendar code means once — future syncs will remember it automatically.</p>
+                       </div>
+                       <button type="button" class="btn btn-primary btn-sm" id="btn-apply-unmatched" ${state.syncBusy ? 'disabled' : ''}>Save Rules &amp; Re-Sync</button>
+                     </div>
+                     ${unmatched
+                       .map(
+                         (u, i) => `
+                           <div class="unmatched-row">
+                             <div>
+                               <div class="unmatched-title">${esc(u.title)}</div>
+                               <div class="unmatched-meta">${u.count} event${u.count === 1 ? '' : 's'} · sample ${u.sampleDate}${u.sampleHours ? ` (${u.sampleHours}h)` : ''} · ${esc(u.feedLabel || '')}</div>
+                             </div>
+                             <select class="select" data-unmatched-title="${esc(u.title)}" data-unmatched-idx="${i}">
+                               ${facOptionsHtml('', false, true)}
+                             </select>
+                           </div>
+                         `
+                       )
+                       .join('')}
+                   </div>`
+                : ''
+            }
+
+            <div class="sync-section">
+              <div class="sync-section-head">
+                <div>
+                  <h3 class="card-title" style="font-size:14.5px;">Title Matching Rules (Qgenda Codes)</h3>
+                  <p class="card-desc">If an event title or location contains the text below (case-insensitive), assign it automatically.</p>
+                </div>
+                <button type="button" class="btn btn-sm" id="btn-add-rule">${ICONS.plus} Add Rule</button>
+              </div>
+              <div class="rule-list">
+                ${
+                  cfg.rules.length === 0
+                    ? `<p class="card-desc" style="font-size:12.5px;">No custom rules yet. Built-in hints already match <em>Oviedo</em>, <em>Osceola</em>, and <em>VA</em>.</p>`
+                    : cfg.rules
+                        .map(
+                          (r, idx) => `
+                            <div class="rule-row">
+                              <input type="text" class="input" data-rule-pattern="${idx}" placeholder="e.g. OVD-ED-D or OSC_FSER" value="${esc(r.pattern || '')}" />
+                              <select class="select" data-rule-fac="${idx}">
+                                ${facOptionsHtml(r.facilityId, false, true)}
+                              </select>
+                              <button type="button" class="btn-danger-ghost" data-del-rule="${idx}" title="Delete rule">${ICONS.trash}</button>
+                            </div>
+                          `
+                        )
+                        .join('')
+                }
+              </div>
+            </div>
+
+            <div class="sync-section" style="padding-top:12px;border-top:1px solid var(--border);">
+              <div class="sync-section-head" style="margin-bottom:0;">
+                <div>
+                  <h3 class="card-title" style="font-size:13.5px;">Or upload an exported <code>.ics</code> file</h3>
+                  <p class="card-desc" style="font-size:12px;">Useful for one-off imports or testing rules on a downloaded calendar file.</p>
+                </div>
+                <label class="btn btn-sm" style="cursor:pointer;">
+                  Choose .ics File
+                  <input type="file" id="input-ics-file" accept=".ics,text/calendar" style="display:none;" />
+                </label>
+              </div>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+            <button type="button" class="btn" id="btn-save-cal-cfg" ${state.syncBusy ? 'disabled' : ''}>Save Settings</button>
+            <button type="button" class="btn btn-primary" id="btn-run-cal-sync" ${state.syncBusy ? 'disabled' : ''}>
+              ${ICONS.sync} ${state.syncBusy ? 'Syncing…' : `Save &amp; Sync ${state.taxYear}`}
+            </button>
+          </div>
         </div>
       </div>
     `;
@@ -2091,6 +2313,186 @@ function bindEvents(logged, goalSnap) {
       state.modal = null;
       toast(`Added ${count} ${f.shortName} shifts`);
       render();
+    });
+  }
+
+  // Open Calendar Sync modal
+  document.getElementById('btn-open-sync')?.addEventListener('click', async () => {
+    try {
+      state.calendarConfig = await client.getCalendarConfig();
+    } catch {}
+    state.modal = { type: 'calendar-sync', data: {} };
+    render();
+  });
+
+  // Calendar Sync modal controls
+  if (state.modal?.type === 'calendar-sync') {
+    const cfg = state.calendarConfig;
+
+    const readFormIntoConfig = () => {
+      document.querySelectorAll('[data-feed-label]').forEach((el) => {
+        const i = Number(el.dataset.feedLabel);
+        if (cfg.feeds[i]) cfg.feeds[i].label = el.value;
+      });
+      document.querySelectorAll('[data-feed-url]').forEach((el) => {
+        const i = Number(el.dataset.feedUrl);
+        if (cfg.feeds[i]) cfg.feeds[i].url = el.value;
+      });
+      document.querySelectorAll('[data-feed-fac]').forEach((el) => {
+        const i = Number(el.dataset.feedFac);
+        if (cfg.feeds[i]) cfg.feeds[i].defaultFacilityId = el.value;
+      });
+      document.querySelectorAll('[data-feed-hours]').forEach((el) => {
+        const i = Number(el.dataset.feedHours);
+        if (cfg.feeds[i]) cfg.feeds[i].hoursMode = el.value;
+      });
+      document.querySelectorAll('[data-feed-enabled]').forEach((el) => {
+        const i = Number(el.dataset.feedEnabled);
+        if (cfg.feeds[i]) cfg.feeds[i].enabled = el.checked;
+      });
+      document.querySelectorAll('[data-rule-pattern]').forEach((el) => {
+        const i = Number(el.dataset.rulePattern);
+        if (cfg.rules[i]) cfg.rules[i].pattern = el.value;
+      });
+      document.querySelectorAll('[data-rule-fac]').forEach((el) => {
+        const i = Number(el.dataset.ruleFac);
+        if (cfg.rules[i]) cfg.rules[i].facilityId = el.value;
+      });
+    };
+
+    document.getElementById('btn-add-feed')?.addEventListener('click', () => {
+      readFormIntoConfig();
+      const idx = cfg.feeds.length;
+      cfg.feeds.push({
+        id: `feed-${Date.now().toString(36)}-${idx}`,
+        label: idx === 0 ? 'VA Calendar' : idx === 1 ? 'HCA / Qgenda' : `Calendar ${idx + 1}`,
+        url: '',
+        enabled: true,
+        defaultFacilityId: idx === 0 ? 'va' : 'auto',
+        hoursMode: 'facility',
+        useBuiltinHints: true,
+      });
+      render();
+    });
+
+    document.querySelectorAll('[data-del-feed]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        readFormIntoConfig();
+        cfg.feeds.splice(Number(btn.dataset.delFeed), 1);
+        render();
+      });
+    });
+
+    document.getElementById('btn-add-rule')?.addEventListener('click', () => {
+      readFormIntoConfig();
+      cfg.rules.push({
+        id: `rule-${Date.now().toString(36)}`,
+        pattern: '',
+        facilityId: 'oviedo',
+        matchType: 'contains',
+        matchField: 'summary_and_location',
+      });
+      render();
+    });
+
+    document.querySelectorAll('[data-del-rule]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        readFormIntoConfig();
+        cfg.rules.splice(Number(btn.dataset.delRule), 1);
+        render();
+      });
+    });
+
+    document.getElementById('btn-save-cal-cfg')?.addEventListener('click', async () => {
+      readFormIntoConfig();
+      try {
+        state.calendarConfig = await client.saveCalendarConfig(cfg);
+        toast('Calendar settings saved');
+        render();
+      } catch (err) {
+        toast(err.message || 'Could not save calendar settings');
+      }
+    });
+
+    const runSaveAndSync = async () => {
+      readFormIntoConfig();
+      state.syncBusy = true;
+      render();
+      try {
+        state.calendarConfig = await client.saveCalendarConfig(cfg);
+        const report = await client.syncCalendars(state.taxYear);
+        state.syncReport = report;
+        state.shifts = report.shifts;
+        state.calendarConfig.lastSyncedAt = report.lastSyncedAt;
+        toast(`Synced ${report.totalMatched} shifts${report.unmatchedTitles?.length ? ` (${report.unmatchedTitles.length} titles need mapping)` : ''}`);
+      } catch (err) {
+        toast(err.message || 'Sync failed');
+      } finally {
+        state.syncBusy = false;
+        render();
+      }
+    };
+
+    document.getElementById('btn-run-cal-sync')?.addEventListener('click', runSaveAndSync);
+
+    document.getElementById('btn-apply-unmatched')?.addEventListener('click', async () => {
+      readFormIntoConfig();
+      let added = 0;
+      document.querySelectorAll('[data-unmatched-title]').forEach((sel) => {
+        const facId = sel.value;
+        const title = sel.dataset.unmatchedTitle;
+        if (facId && title) {
+          cfg.rules.push({
+            id: `rule-${Date.now().toString(36)}-${added}`,
+            pattern: title,
+            facilityId: facId,
+            matchType: 'exact',
+            matchField: 'summary_only',
+          });
+          added += 1;
+        }
+      });
+      if (added === 0) {
+        toast('Pick at least one facility or Ignore option first');
+        return;
+      }
+      await runSaveAndSync();
+    });
+
+    document.getElementById('input-ics-file')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const icsText = await file.text();
+        state.syncBusy = true;
+        render();
+        const report = await client.importIcsText({
+          year: state.taxYear,
+          label: file.name.replace(/\.ics$/i, ''),
+          icsText,
+          defaultFacilityId: 'auto',
+          hoursMode: 'facility',
+        });
+        state.syncReport = {
+          ...report,
+          feedReports: [
+            {
+              label: file.name,
+              ok: true,
+              matched: report.totalMatched,
+              ignored: report.totalIgnored,
+              unmatchedCount: (report.unmatchedTitles || []).reduce((a, b) => a + b.count, 0),
+            },
+          ],
+        };
+        state.shifts = report.shifts;
+        toast(`Imported ${report.totalMatched} shifts from ${file.name}`);
+      } catch (err) {
+        toast(err.message || 'Could not import .ics file');
+      } finally {
+        state.syncBusy = false;
+        render();
+      }
     });
   }
 }
