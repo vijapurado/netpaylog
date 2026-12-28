@@ -115,6 +115,7 @@ export class DataClient {
       const settings = this.mergeSettings(data.settings, year);
       return {
         year,
+        years: Array.isArray(data.years) ? data.years : [],
         shifts: Array.isArray(data.shifts) ? data.shifts : [],
         settings,
       };
@@ -132,8 +133,16 @@ export class DataClient {
       localStorage.setItem(lsInitializedKey(year), '1');
     }
 
+    const yearSet = new Set([year]);
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) || '';
+      const m = k.match(/^netpaylog_v1_(?:shifts|settings)_(\d{4})$/);
+      if (m) yearSet.add(Number(m[1]));
+    }
+
     return {
       year,
+      years: Array.from(yearSet).sort((a, b) => a - b),
       shifts: Array.isArray(shifts) ? shifts : [],
       settings: this.mergeSettings(settings, year),
     };
@@ -290,17 +299,26 @@ export class DataClient {
       return;
     }
 
+    const yearSet = new Set([2026, 2027]);
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) || '';
+      const m = k.match(/^netpaylog_v1_(?:shifts|settings)_(\d{4})$/);
+      if (m) yearSet.add(Number(m[1]));
+    }
+    const years = Array.from(yearSet).sort((a, b) => a - b);
+    const shifts = [];
+    const settings = {};
+    for (const y of years) {
+      shifts.push(...readJson(lsShiftsKey(y), []));
+      const s = readJson(lsSettingsKey(y), null);
+      if (s !== null) settings[y] = s;
+    }
+
     const payload = {
       exportedAt: new Date().toISOString(),
       mode: 'local',
-      shifts: [
-        ...readJson(lsShiftsKey(2026), []),
-        ...readJson(lsShiftsKey(2027), []),
-      ],
-      settings: {
-        2026: readJson(lsSettingsKey(2026), null),
-        2027: readJson(lsSettingsKey(2027), null),
-      },
+      shifts,
+      settings,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);

@@ -21,14 +21,28 @@ import { usd, usdExact, pct, num1, num0, formatShortDate, formatMonthYear, today
 
 const client = new DataClient();
 
+const DEFAULT_START_YEAR = Math.min(2040, Math.max(2020, new Date().getFullYear()));
+const HIDDEN_YEARS_KEY = 'netpaylog_hidden_years';
+
+function readHiddenYears() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(HIDDEN_YEARS_KEY) || '[]');
+    return Array.isArray(arr) ? arr.map(Number).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
 const state = {
   ready: false,
   previewAuthScreen: false,
   activeTab: 'overview', // 'overview' | 'shifts' | 'calendar' | 'taxes'
   taxViewSource: 'logged', // 'logged' | 'plan'
-  taxYear: new Date().getFullYear() === 2027 ? 2027 : 2026,
+  taxYear: DEFAULT_START_YEAR,
+  availableYears: [2026, 2027],
+  hiddenYears: readHiddenYears(),
   shifts: [],
-  settings: createDefaultSettings(2026),
+  settings: createDefaultSettings(DEFAULT_START_YEAR),
   filters: {
     facility: 'all',
     status: 'all',
@@ -317,11 +331,33 @@ function scheduleSaveSettings() {
 
 /* ---------------- Bootstrap ---------------- */
 
+function saveHiddenYears() {
+  try {
+    localStorage.setItem(HIDDEN_YEARS_KEY, JSON.stringify(state.hiddenYears));
+  } catch {}
+}
+
+function getVisibleYears() {
+  const hidden = new Set(state.hiddenYears);
+  const visible = state.availableYears.filter((y) => !hidden.has(y) || y === state.taxYear);
+  if (visible.length === 0) return [state.taxYear];
+  return visible.sort((a, b) => a - b);
+}
+
+function mergeYears(extraYears = []) {
+  const set = new Set([...state.availableYears, ...extraYears, state.taxYear]);
+  state.availableYears = Array.from(set)
+    .map(Number)
+    .filter((y) => Number.isInteger(y) && y >= 2020 && y <= 2040)
+    .sort((a, b) => a - b);
+}
+
 async function loadYear(year) {
   state.taxYear = year;
   const data = await client.bootstrap(year);
   state.shifts = data.shifts;
   state.settings = data.settings;
+  mergeYears(data.years || []);
   render();
 }
 
@@ -523,10 +559,15 @@ function render() {
         </nav>
 
         <div class="topbar-right">
-          <div class="year-switch" role="group" aria-label="Tax year">
-            <button type="button" class="year-btn ${state.taxYear === 2026 ? 'active' : ''}" data-year="2026">2026</button>
-            <button type="button" class="year-btn ${state.taxYear === 2027 ? 'active' : ''}" data-year="2027">2027</button>
-          </div>
+          <select class="year-select" id="select-tax-year" aria-label="Tax year">
+            ${getVisibleYears()
+              .map((y) => {
+                const yc = getTaxYearConfig(y);
+                return `<option value="${y}" ${y === state.taxYear ? 'selected' : ''}>${y}${yc.isEstimated ? ' (est.)' : ''}</option>`;
+              })
+              .join('')}
+            <option value="__add__">+ Add year…</option>
+          </select>
 
           <span class="status-pill ${isRemote ? 'remote' : ''}" title="${isRemote ? 'Synced to private Cloudflare D1 database' : 'Stored locally in this browser until deployed to Cloudflare'}">
             <span class="status-dot"></span>
@@ -612,7 +653,7 @@ function renderOverviewTab(logged, goalSnap) {
     <div class="page-head">
       <div>
         <h1 class="page-title">${state.taxYear} Take-Home &amp; Goal Planner</h1>
-        <p class="page-subtitle">Married Filing Jointly · ${state.settings.tax.stateTaxRate > 0 ? `${state.settings.tax.stateTaxRate}% state tax` : 'Florida (0% state tax)'} · Live IRS ${state.taxYear} brackets</p>
+        <p class="page-subtitle">Married Filing Jointly · ${state.settings.tax.stateTaxRate > 0 ? `${state.settings.tax.stateTaxRate}% state tax` : 'Florida (0% state tax)'} · ${logged.taxAll.isEstimated ? `Est. using ${logged.taxAll.basedOnYear} IRS brackets` : `Live IRS ${state.taxYear} brackets`}</p>
       </div>
       <div class="head-actions">
         <button type="button" class="btn" id="btn-open-sync">${ICONS.sync} Sync Calendars</button>
@@ -1433,6 +1474,49 @@ function renderTaxesTab(logged) {
             )
             .join('')}
         </section>
+
+        <section class="surface card-pad">
+          <div class="card-title-row" style="margin-bottom:10px;">
+            <div>
+              <h2 class="card-title" style="margin-bottom:2px;">Manage Tax Years</h2>
+              <p class="card-desc">Add future years like <code>2028</code> or hide older years from the dropdown. Hiding never deletes your saved D1 data.</p>
+            </div>
+            <form id="form-add-year" style="display:flex;gap:8px;align-items:center;">
+              <input type="number" id="input-new-year" class="input" style="width:92px;" min="2020" max="2040" placeholder="2028" value="${Math.min(2040, Math.max(...state.availableYears) + 1)}" aria-label="Add year" />
+              <button type="submit" class="btn btn-sm">${ICONS.plus} Add Year</button>
+            </form>
+          </div>
+          <div>
+            ${state.availableYears
+              .map((y) => {
+                const yc = getTaxYearConfig(y);
+                const isHidden = state.hiddenYears.includes(y);
+                const isCurrent = y === state.taxYear;
+                return `
+                  <div class="year-chip-row">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <strong class="tabular" style="font-size:14.5px;">${y}</strong>
+                      <span class="${yc.isEstimated ? 'pill-pending' : 'pill-ok'}">${yc.isEstimated ? `Est. (${yc.basedOnYear} IRS)` : 'Official IRS'}</span>
+                      ${isCurrent ? `<span style="font-size:11.5px;color:var(--ink-muted);font-weight:600;">Active</span>` : ''}
+                      ${isHidden && !isCurrent ? `<span style="font-size:11.5px;color:var(--ink-muted);">Hidden</span>` : ''}
+                    </div>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                      ${!isCurrent ? `<button type="button" class="btn btn-sm" data-open-year="${y}">Open</button>` : ''}
+                      ${
+                        isHidden
+                          ? `<button type="button" class="btn btn-sm" data-unhide-year="${y}">Show</button>`
+                          : getVisibleYears().length > 1 && !isCurrent
+                            ? `<button type="button" class="btn btn-sm btn-ghost" data-hide-year="${y}">Hide</button>`
+                            : ''
+                      }
+                      <button type="button" class="btn btn-sm btn-danger-ghost" data-clear-year="${y}" title="Permanently delete all ${y} shifts">Clear Shifts</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </section>
       </div>
 
       <div class="sticky-summary" style="display:flex;flex-direction:column;gap:20px;">
@@ -1880,13 +1964,86 @@ function bindEvents(logged, goalSnap) {
     });
   });
 
-  // Year switch
-  document.querySelectorAll('[data-year]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const y = Number(btn.dataset.year);
-      if (y === state.taxYear) return;
+  // Dynamic year switch dropdown
+  document.getElementById('select-tax-year')?.addEventListener('change', async (e) => {
+    const val = e.target.value;
+    if (val === '__add__') {
+      const suggestion = Math.min(2040, Math.max(...state.availableYears) + 1);
+      const raw = window.prompt('Enter a tax year to add (2020–2040):', String(suggestion));
+      const y = Number(raw);
+      if (!raw || !Number.isInteger(y) || y < 2020 || y > 2040) {
+        render();
+        return;
+      }
+      state.hiddenYears = state.hiddenYears.filter((hy) => hy !== y);
+      saveHiddenYears();
+      mergeYears([y]);
+      await loadYear(y);
+      await client.saveSettings(y, state.settings).catch(() => {});
+      toast(`Added ${y} tax year`);
+      return;
+    }
+    const y = Number(val);
+    if (y && y !== state.taxYear) {
       await loadYear(y);
       toast(`Switched to ${y} tax year`);
+    }
+  });
+
+  // Manage Tax Years controls (inside Tax & Deductions)
+  document.getElementById('form-add-year')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const y = Number(document.getElementById('input-new-year')?.value);
+    if (!Number.isInteger(y) || y < 2020 || y > 2040) {
+      toast('Enter a valid year between 2020 and 2040');
+      return;
+    }
+    state.hiddenYears = state.hiddenYears.filter((hy) => hy !== y);
+    saveHiddenYears();
+    mergeYears([y]);
+    await loadYear(y);
+    await client.saveSettings(y, state.settings).catch(() => {});
+    toast(`Opened ${y} tax year`);
+  });
+
+  document.querySelectorAll('[data-open-year]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const y = Number(btn.dataset.openYear);
+      await loadYear(y);
+      toast(`Switched to ${y} tax year`);
+    });
+  });
+
+  document.querySelectorAll('[data-hide-year]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const y = Number(btn.dataset.hideYear);
+      if (!state.hiddenYears.includes(y)) {
+        state.hiddenYears.push(y);
+        saveHiddenYears();
+        toast(`Hid ${y} from dropdown (data stays safely in D1)`);
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-unhide-year]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const y = Number(btn.dataset.unhideYear);
+      state.hiddenYears = state.hiddenYears.filter((hy) => hy !== y);
+      saveHiddenYears();
+      toast(`Showing ${y} in dropdown`);
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-clear-year]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const y = Number(btn.dataset.clearYear);
+      if (!window.confirm(`Permanently delete ALL shifts logged for ${y}? This cannot be undone.`)) return;
+      await client.clearShifts(y);
+      if (y === state.taxYear) state.shifts = [];
+      toast(`Cleared all shifts for ${y}`);
+      render();
     });
   });
 

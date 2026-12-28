@@ -538,10 +538,15 @@ async function handleMe(request, env, url) {
 
 /* ---------------- Data API (User-Scoped D1 Queries) ---------------- */
 
+function normalizeYear(raw) {
+  const y = Number(raw);
+  if (Number.isInteger(y) && y >= 2020 && y <= 2040) return y;
+  const cur = new Date().getFullYear();
+  return cur >= 2020 && cur <= 2040 ? cur : 2026;
+}
+
 function parseYear(url) {
-  const raw = Number(url.searchParams.get('year'));
-  if (raw === 2026 || raw === 2027) return raw;
-  return new Date().getFullYear() === 2027 ? 2027 : 2026;
+  return normalizeYear(url.searchParams.get('year'));
 }
 
 function mapShiftRow(r) {
@@ -609,6 +614,15 @@ async function handleBootstrap(env, session, url) {
     .bind(session.email, year)
     .first();
 
+  const yearsRes = await env.DB.prepare(
+    `SELECT DISTINCT tax_year FROM shifts WHERE user_email = ? AND tax_year >= 2020
+     UNION
+     SELECT DISTINCT tax_year FROM settings WHERE user_email = ? AND tax_year >= 2020
+     ORDER BY tax_year ASC`
+  )
+    .bind(session.email, session.email)
+    .all();
+
   let settings = null;
   if (settingsRow && settingsRow.payload) {
     try {
@@ -622,6 +636,7 @@ async function handleBootstrap(env, session, url) {
     user: { email: session.email, name: session.name, picture: session.picture },
     authMode: session.authMode,
     year,
+    years: (yearsRes.results || []).map((r) => Number(r.tax_year)).filter((y) => y >= 2020 && y <= 2040),
     shifts: (shiftsRes.results || []).map(mapShiftRow),
     settings,
   });
@@ -1215,9 +1230,16 @@ async function applyNormalizedEventsToDb({
 
     stmts.push(
       env.DB.prepare(
-        `INSERT OR REPLACE INTO shifts
+        `INSERT INTO shifts
          (id, user_email, tax_year, facility_id, shift_date, hours, hourly_rate, status, differential, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           tax_year = excluded.tax_year,
+           facility_id = excluded.facility_id,
+           shift_date = excluded.shift_date,
+           status = excluded.status,
+           updated_at = excluded.updated_at
+         WHERE shifts.user_email = excluded.user_email`
       ).bind(
         shiftId,
         session.email,
@@ -1282,7 +1304,7 @@ async function applyParsedEventsToDb(opts) {
 
 async function handleCalendarSync(request, env, session) {
   const body = await request.json().catch(() => ({}));
-  const year = body.year === 2027 ? 2027 : 2026;
+  const year = normalizeYear(body.year);
   const cfg = await loadCalendarConfig(env, session.email);
   const enabledGoogle = (cfg.googleCalendars || []).filter((c) => c.enabled !== false);
   const enabledFeeds = (cfg.feeds || []).filter((f) => f.enabled !== false);
@@ -1448,7 +1470,7 @@ async function handleImportIcs(request, env, session) {
     return jsonResponse({ error: '.ics file exceeds 3 MB limit' }, 400);
   }
 
-  const year = body.year === 2027 ? 2027 : 2026;
+  const year = normalizeYear(body.year);
   const label = String(body.label || 'Uploaded .ics').trim().slice(0, 80);
   const cfg = await loadCalendarConfig(env, session.email);
   const facilities = await loadUserFacilities(env, session.email, year);

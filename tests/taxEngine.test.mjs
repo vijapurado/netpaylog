@@ -134,3 +134,14 @@ console.log('Running NetPayLog tax engine & goal solver tests...\n');
 }
 
 console.log('\nAll tests passed!');
+
+// 6. Dynamic future tax year (2028 falls back to 2027 IRS brackets with isEstimated=true)
+{
+  const y2028 = calculateTaxes({ grossIncome: 280000, taxYear: 2028 });
+  const y2027 = calculateTaxes({ grossIncome: 280000, taxYear: 2027 });
+  assert.equal(y2028.taxYear, 2028);
+  assert.equal(y2028.isEstimated, true);
+  assert.equal(y2028.basedOnYear, 2027);
+  approx(y2028.netTakeHome, y2027.netTakeHome, 0.01, '2028 est matches 2027 brackets');
+  console.log('✓ Dynamic future year (2028 est. using 2027 IRS brackets) verified');
+}

@@ -59,8 +59,27 @@ export const TAX_YEAR_DATA = {
   },
 };
 
+export const TAX_YEAR_KEYS = Object.keys(TAX_YEAR_DATA).map(Number).sort((a, b) => a - b);
+export const LATEST_TAX_YEAR = TAX_YEAR_KEYS[TAX_YEAR_KEYS.length - 1];
+
+export function isEstimatedTaxYear(year) {
+  return !TAX_YEAR_DATA[Number(year)];
+}
+
 export function getTaxYearConfig(year) {
-  return TAX_YEAR_DATA[Number(year)] || TAX_YEAR_DATA[2026];
+  const y = Number(year);
+  if (TAX_YEAR_DATA[y]) {
+    return { ...TAX_YEAR_DATA[y], isEstimated: false, basedOnYear: y };
+  }
+  const fallbackYear = y < TAX_YEAR_KEYS[0] ? TAX_YEAR_KEYS[0] : LATEST_TAX_YEAR;
+  const fallback = TAX_YEAR_DATA[fallbackYear];
+  return {
+    ...fallback,
+    year: Number.isFinite(y) && y >= 2020 && y <= 2040 ? y : fallbackYear,
+    label: `${y} Tax Year (est. using ${fallbackYear} IRS brackets)`,
+    isEstimated: true,
+    basedOnYear: fallbackYear,
+  };
 }
 
 function clampNonNeg(val) {
@@ -242,6 +261,8 @@ export function calculateTaxes({
 
   return {
     taxYear: cfg.year,
+    isEstimated: Boolean(cfg.isEstimated),
+    basedOnYear: cfg.basedOnYear || cfg.year,
     config: cfg,
     // Gross
     primaryGross,

@@ -252,6 +252,40 @@ button {
   color: var(--surface);
 }
 
+.year-select {
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 0 26px 0 10px;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.14s ease;
+}
+
+.year-select:hover,
+.year-select:focus {
+  border-color: var(--border-strong);
+}
+
+.year-chip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.year-chip-row:last-child {
+  border-bottom: none;
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;
