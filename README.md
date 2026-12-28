@@ -52,63 +52,69 @@ npm run cf:dev
 
 ---
 
-## Deploy to Cloudflare (Free Tier)
+## Deploy to Cloudflare Pages (`netpaylog.pages.dev`)
 
-### 1. Create the D1 database
+NetPayLog uses **Cloudflare Pages Functions** (`functions/api/[[path]].js` and `functions/auth/[[path]].js`) so you keep the clean `netpaylog.pages.dev` domain **and** get full cross-device **D1 cloud sync** + **Gmail allowlist login**.
 
-```bash
-npx wrangler login
-npx wrangler d1 create netpaylog-db
-```
+There is no `wrangler.jsonc` lock-in in the repo root, so you can configure your D1 binding and secrets directly in the Cloudflare Pages dashboard.
 
-Copy the returned `database_id` into `wrangler.jsonc` (`REPLACE_WITH_YOUR_D1_DATABASE_ID`), then initialize the tables:
+### 1. Create the Pages project from GitHub
 
-```bash
-npm run db:init:remote
-```
+In **Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git**, select `vijapurado/netpaylog` and use:
+- **Production branch:** `main`
+- **Framework preset:** `Vite` *(or `None`)*
+- **Build command:** `npm run build`
+- **Build output directory:** `dist`
 
-### 2. Create Google OAuth 2.0 credentials
+Click **Save and Deploy** — your site deploys right away to `https://netpaylog.pages.dev`.
+
+### 2. Create & initialize the D1 database (cloud sync)
+
+1. Go to **Storage & Databases → D1 SQL Database → Create**.
+2. Name it `netpaylog-db` and create it.
+3. Open the **Console** tab inside `netpaylog-db`, paste the contents of `schema.sql`, and click **Execute**.
+
+### 3. Attach the D1 binding to Pages
+
+1. Go to **Workers & Pages → `netpaylog` → Settings → Bindings**.
+2. Click **Add → D1 database**:
+   - **Variable name:** `DB` *(exact match)*
+   - **D1 database:** `netpaylog-db`
+3. Save (add it for **Production**; optionally also for Preview).
+
+### 4. Create Google OAuth 2.0 credentials
 
 1. Go to [Google Cloud Console → APIs & Services → Credentials](https://console.cloud.google.com/apis/credentials).
-2. Create an **OAuth consent screen** (External → Testing, or add your Gmail & your wife's Gmail under **Test users** — zero Google verification needed for personal use!).
+2. Configure the **OAuth consent screen** (External → Testing, add your Gmail & your wife's Gmail under **Test users** — no Google app verification needed for personal use).
 3. Create an **OAuth Client ID** → **Web application**:
-   - **Authorized redirect URI**: `https://netpaylog.<your-subdomain>.workers.dev/auth/google/callback`  
-     *(or `https://yourdomain.com/auth/google/callback` if you attach a custom domain)*
+   - **Authorized JavaScript origin:** `https://netpaylog.pages.dev`
+   - **Authorized redirect URI:** `https://netpaylog.pages.dev/auth/google/callback`
 4. Copy the **Client ID** and **Client Secret**.
 
-### 3. Set secrets & your Gmail allowlist
+### 5. Set Environment Variables (Secrets) in Pages
 
-```bash
-npx wrangler secret put GOOGLE_CLIENT_ID
-npx wrangler secret put GOOGLE_CLIENT_SECRET
-npx wrangler secret put ALLOWED_EMAILS
-# Enter: you@gmail.com
-```
-
-### 4. Deploy
-
-```bash
-npm run cf:deploy
-```
+1. Go to **Workers & Pages → `netpaylog` → Settings → Variables and Secrets**.
+2. Add these for **Production** (encrypt the client secret):
+   - `GOOGLE_CLIENT_ID` = your Google OAuth Client ID
+   - `GOOGLE_CLIENT_SECRET` = your Google OAuth Client Secret
+   - `ALLOWED_EMAILS` = `you@gmail.com`
+3. Go to **Deployments** and click **Retry deployment** on your latest build (so the new D1 binding & env vars attach).
 
 ### Adding your wife's Gmail later
 
-No code changes or redeploy required — just update `ALLOWED_EMAILS` with a comma-separated list:
+No code changes needed — edit `ALLOWED_EMAILS` in **Settings → Variables and Secrets**:
 
-```bash
-npx wrangler secret put ALLOWED_EMAILS
-# Enter: you@gmail.com,wife@gmail.com
+```
+you@gmail.com,wife@gmail.com
 ```
 
-*(Or edit `ALLOWED_EMAILS` directly in Cloudflare Dashboard → Workers & Pages → `netpaylog` → Settings → Variables and Secrets.)*
-
-Each approved Gmail account gets its own isolated shift log & settings inside D1. *(If you ever want to share the exact same dataset instead of separate accounts, we can add a shared household ID flag.)*
+Then retry the latest deployment (or push a commit). Each approved Gmail account gets its own isolated shift log & settings inside D1.
 
 ### Alternative: Cloudflare Zero Trust Access
 
-If you prefer managing login purely inside Cloudflare Zero Trust (One-Time PIN email or Google IdP) without configuring Worker OAuth secrets:
-1. Enable **Cloudflare Access** on your custom domain / Worker route with an email allowlist policy.
-2. Set `TRUST_CF_ACCESS = "true"` and `ALLOWED_EMAILS = "you@gmail.com"` in Worker vars/secrets.
+If you prefer managing login purely inside Cloudflare Zero Trust without configuring OAuth secrets:
+1. Enable **Cloudflare Access** on `netpaylog.pages.dev` with an email allowlist policy.
+2. Add `TRUST_CF_ACCESS = true` and `ALLOWED_EMAILS = you@gmail.com` in **Variables and Secrets** (keep the `DB` D1 binding attached for cross-device sync).
 
 ---
 

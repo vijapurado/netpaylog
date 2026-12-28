@@ -5,8 +5,8 @@
 ALLOWED_EMAILS="yourname@gmail.com"
 
 # Google Cloud Console OAuth 2.0 Web Client credentials
-# Authorized redirect URI (local): http://127.0.0.1:8787/auth/google/callback
-# Authorized redirect URI (prod):  https://netpaylog.<your-subdomain>.workers.dev/auth/google/callback
+# Authorized redirect URI (local): http://127.0.0.1:8788/auth/google/callback
+# Authorized redirect URI (prod):  https://netpaylog.pages.dev/auth/google/callback
 GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
 GOOGLE_CLIENT_SECRET="your-client-secret"
 

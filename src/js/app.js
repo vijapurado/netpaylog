@@ -347,7 +347,7 @@ const ICONS = {
 /* ---------------- Rendering: Auth / Sign-In Screen ---------------- */
 
 function renderAuthScreen() {
-  const { backendAvailable, oauthConfigured, allowlistConfigured } = client.authInfo;
+  const { backendAvailable, oauthConfigured, allowlistConfigured, hasDb } = client.authInfo;
   const app = document.getElementById('app');
   app.innerHTML = `
     <div class="auth-shell">
@@ -369,7 +369,7 @@ function renderAuthScreen() {
                </a>`
             : `<button type="button" class="google-btn" id="btn-enter-preview">
                  ${ICONS.google}
-                 <span>Sign in with Google (Cloudflare)</span>
+                 <span>Sign in with Google (Cloudflare Pages)</span>
                </button>`
         }
 
@@ -380,8 +380,14 @@ function renderAuthScreen() {
 
         <div class="auth-meta-list">
           <div class="auth-meta-row">
-            <span>Host Security</span>
-            <span class="pill-ok">Cloudflare Workers + D1</span>
+            <span>Host Platform</span>
+            <span class="pill-ok">Cloudflare Pages + D1</span>
+          </div>
+          <div class="auth-meta-row">
+            <span>D1 Cloud Sync</span>
+            <span class="${hasDb ? 'pill-ok' : 'pill-pending'}">
+              ${hasDb ? 'DB Binding Active' : 'DB binding pending'}
+            </span>
           </div>
           <div class="auth-meta-row">
             <span>Access Control</span>

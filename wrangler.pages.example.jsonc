@@ -1,0 +1,15 @@
+{
+  // Optional: only needed if you prefer managing Pages config in git instead of the Cloudflare Dashboard.
+  // Keeping this as an example lets you edit D1 bindings & secrets directly in the Cloudflare Pages UI.
+  "name": "netpaylog",
+  "compatibility_date": "2025-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "pages_build_output_dir": "./dist",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "netpaylog-db",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+    }
+  ]
+}

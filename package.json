@@ -9,8 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "test:tax": "node tests/taxEngine.test.mjs",
-    "cf:dev": "vite build && npx wrangler dev",
-    "cf:deploy": "vite build && npx wrangler deploy",
+    "cf:dev": "vite build && npx wrangler pages dev ./dist --d1=DB",
+    "cf:deploy": "vite build && npx wrangler pages deploy ./dist --project-name=netpaylog",
     "db:init:local": "npx wrangler d1 execute netpaylog-db --local --file=./schema.sql",
     "db:init:remote": "npx wrangler d1 execute netpaylog-db --remote --file=./schema.sql"
   },

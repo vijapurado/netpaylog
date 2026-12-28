@@ -227,10 +227,17 @@ function decodeJwtPayload(jwt) {
 /* ---------------- Google OAuth 2.0 (PKCE + Allowlist) ---------------- */
 
 async function handleGoogleLoginStart(request, env, url) {
+  if (!env.DB) {
+    return htmlErrorPage(
+      'Database Binding Missing',
+      'Add a D1 database binding named DB in Cloudflare Pages → Settings → Bindings (and run schema.sql in the D1 Console), then redeploy.',
+      503
+    );
+  }
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
     return htmlErrorPage(
       'Google OAuth Not Configured',
-      'Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and ALLOWED_EMAILS in your Cloudflare Worker secrets before signing in.',
+      'Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and ALLOWED_EMAILS in your Cloudflare Pages Environment Variables before signing in.',
       503
     );
   }
