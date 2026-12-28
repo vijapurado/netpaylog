@@ -88,6 +88,12 @@ function shiftGross(s) {
   return (Number(s.hours) || 0) * (Number(s.hourlyRate) || 0) + (Number(s.differential) || 0);
 }
 
+function isTimeAndHalfShift(s) {
+  const base = (Number(s.hours) || 0) * (Number(s.hourlyRate) || 0);
+  const diff = Number(s.differential) || 0;
+  return base > 0 && diff > 0 && Math.abs(diff - base * 0.5) < 0.05;
+}
+
 function computeLoggedStats() {
   const byFacility = {};
   for (const f of state.settings.facilities) {
@@ -1483,7 +1489,12 @@ function renderModal() {
   if (type === 'shift') {
     const isEdit = Boolean(data.id);
     const f = getFacility(data.facilityId);
-    const previewGross = (Number(data.hours) || 0) * (Number(data.hourlyRate) || 0) + (Number(data.differential) || 0);
+    const baseGross = (Number(data.hours) || 0) * (Number(data.hourlyRate) || 0);
+    const existingDiff = Number(data.differential) || 0;
+    const is15x = isTimeAndHalfShift(data);
+    const hasCustomDiff = existingDiff !== 0 && !is15x;
+    const halfBonus = Math.round(baseGross * 0.5 * 100) / 100;
+    const previewGross = baseGross + existingDiff;
 
     return `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -1531,18 +1542,32 @@ function renderModal() {
                 </div>
 
                 <div class="field full">
-                  <label for="sf-diff">Bonus / Holiday Differential ($) <span class="field-hint">Optional</span></label>
-                  <input id="sf-diff" type="number" step="10" class="input" value="${data.differential || 0}" />
+                  <label class="bonus-toggle-card ${is15x ? 'active' : ''}" id="sf-bonus-card" for="sf-is-15x">
+                    <span class="bonus-toggle-left">
+                      <input id="sf-is-15x" type="checkbox" ${is15x ? 'checked' : ''} />
+                      <span>
+                        <span class="bonus-toggle-title" style="display:block;">Bonus / Holiday Differential (1.5×)</span>
+                        <span class="bonus-toggle-sub" style="display:block;">Multiplies this shift's pay by 1.5×</span>
+                      </span>
+                    </span>
+                    <span class="bonus-toggle-amt tabular" id="sf-15x-amt">+${usdExact(halfBonus)}</span>
+                  </label>
+                  <details style="margin-top:6px;" ${hasCustomDiff ? 'open' : ''}>
+                    <summary style="font-size:12px;color:var(--ink-muted);cursor:pointer;user-select:none;">Custom flat bonus / stipend ($) instead</summary>
+                    <div style="margin-top:8px;">
+                      <input id="sf-diff" type="number" step="10" class="input" style="width:100%;" placeholder="0" value="${hasCustomDiff ? existingDiff : ''}" />
+                    </div>
+                  </details>
                 </div>
 
                 <div class="field full">
                   <label for="sf-notes">Notes <span class="field-hint">Optional</span></label>
-                  <input id="sf-notes" type="text" class="input" placeholder="e.g. Night shift, extra coverage…" value="${esc(data.notes || '')}" />
+                  <input id="sf-notes" type="text" class="input" placeholder="e.g. Night shift, holiday coverage…" value="${esc(data.notes || '')}" />
                 </div>
               </div>
 
               <div class="shift-preview-box">
-                <span>Shift Gross Pay</span>
+                <span id="sf-preview-label">${is15x ? 'Shift Gross Pay (1.5×)' : 'Shift Gross Pay'}</span>
                 <span id="sf-preview-gross" class="tabular">${usdExact(previewGross)}</span>
               </div>
             </div>
@@ -2325,12 +2350,27 @@ function bindEvents(logged, goalSnap) {
     const facSel = document.getElementById('sf-facility');
     const hrsInp = document.getElementById('sf-hours');
     const rateInp = document.getElementById('sf-rate');
+    const is15xChk = document.getElementById('sf-is-15x');
+    const bonusCard = document.getElementById('sf-bonus-card');
+    const halfAmtEl = document.getElementById('sf-15x-amt');
     const diffInp = document.getElementById('sf-diff');
+    const previewLabel = document.getElementById('sf-preview-label');
     const preview = document.getElementById('sf-preview-gross');
 
+    const computeEffectiveDiff = () => {
+      const base = (Number(hrsInp.value) || 0) * (Number(rateInp.value) || 0);
+      if (is15xChk?.checked) return Math.round(base * 0.5 * 100) / 100;
+      return Number(diffInp?.value) || 0;
+    };
+
     const updatePreview = () => {
-      const g = (Number(hrsInp.value) || 0) * (Number(rateInp.value) || 0) + (Number(diffInp.value) || 0);
-      preview.textContent = usdExact(g);
+      const base = (Number(hrsInp.value) || 0) * (Number(rateInp.value) || 0);
+      const halfBonus = Math.round(base * 0.5 * 100) / 100;
+      const checked = Boolean(is15xChk?.checked);
+      if (halfAmtEl) halfAmtEl.textContent = `+${usdExact(halfBonus)}`;
+      if (bonusCard) bonusCard.classList.toggle('active', checked);
+      if (previewLabel) previewLabel.textContent = checked ? 'Shift Gross Pay (1.5×)' : 'Shift Gross Pay';
+      preview.textContent = usdExact(base + computeEffectiveDiff());
     };
 
     facSel.addEventListener('change', () => {
@@ -2341,7 +2381,14 @@ function bindEvents(logged, goalSnap) {
     });
     hrsInp.addEventListener('input', updatePreview);
     rateInp.addEventListener('input', updatePreview);
-    diffInp.addEventListener('input', updatePreview);
+    is15xChk?.addEventListener('change', () => {
+      if (is15xChk.checked && diffInp) diffInp.value = '';
+      updatePreview();
+    });
+    diffInp?.addEventListener('input', () => {
+      if (Number(diffInp.value) && is15xChk?.checked) is15xChk.checked = false;
+      updatePreview();
+    });
 
     document.getElementById('sf-delete')?.addEventListener('click', async () => {
       const id = state.modal.data.id;
@@ -2364,7 +2411,7 @@ function bindEvents(logged, goalSnap) {
         status: document.getElementById('sf-status').value,
         hours: Number(hrsInp.value),
         hourlyRate: Number(rateInp.value),
-        differential: Number(diffInp.value) || 0,
+        differential: computeEffectiveDiff(),
         notes: document.getElementById('sf-notes').value.trim(),
       };
 

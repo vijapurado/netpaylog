@@ -1602,6 +1602,74 @@ button {
   margin-top: 6px;
 }
 
+.bonus-toggle-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  user-select: none;
+}
+
+.bonus-toggle-card:hover {
+  border-color: var(--accent);
+}
+
+.bonus-toggle-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.bonus-toggle-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bonus-toggle-left input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.bonus-toggle-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.bonus-toggle-sub {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.bonus-toggle-amt {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent-text);
+  white-space: nowrap;
+}
+
+.mult-pill {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
 /* ---------------- Auth / Gmail Sign-In Gate ---------------- */
 
 .auth-shell {
