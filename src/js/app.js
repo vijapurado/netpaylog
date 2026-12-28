@@ -1468,7 +1468,7 @@ function renderTaxesTabSummaryInner(t) {
           : ''
       }
       <div class="ledger-row">
-        <span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span>
+        <span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})${t.excessSsCredit > 1 ? `<span class="ledger-sub" style="color:var(--warn-text, #A36216);">~${usd(t.excessSsCredit)} over-withheld across W-2 EINs (refunded on Sch. 3)</span>` : ''}</span>
         <span class="ledger-val">−${usd(t.socialSecurity)}</span>
       </div>
       <div class="ledger-row">
@@ -1480,6 +1480,13 @@ function renderTaxesTabSummaryInner(t) {
         <span class="ledger-val net">${usd(t.netTakeHome)}</span>
       </div>
     </div>
+    ${
+      t.excessSsCredit > 1
+        ? `<div class="notice warn" style="margin-top:12px;margin-bottom:0;font-size:12px;">
+             <span><strong>Multi-employer SS note:</strong> Distinct W-2 EINs may withhold ~<strong>${usd(t.excessSsCredit)}</strong> above the ${state.taxYear} SS cap (${usd(t.ssWageBase)}). Your annual tax above already uses the true single-cap amount — you claim the excess back on Form 1040 Schedule 3.</span>
+           </div>`
+        : ''
+    }
   `;
 }
 
@@ -1591,6 +1598,14 @@ function renderTaxesTab(logged, goalSnap) {
                 <input type="checkbox" id="chk-same-ein" ${tax.oviedoOsceolaSameEin ? 'checked' : ''} />
                 <span>Oviedo &amp; Osceola FSER share the same W-2 employer EIN (no double Social Security withholding between them)</span>
               </label>
+              <p class="field-hint" style="margin-top:4px;margin-left:24px;line-height:1.35;">
+                ${
+                  tax.oviedoOsceolaSameEin
+                    ? `Grouped as <strong>1 W-2</strong> (2 total with VA). Est. excess SS withheld on paychecks: <strong>${usd(t.excessSsCredit)}</strong>.`
+                    : `Counted as <strong>2 separate W-2s</strong> (3 total with VA). Est. excess SS withheld on paychecks: <strong>${usd(t.excessSsCredit)}</strong>.`
+                }
+                Annual Social Security tax liability is always capped once per person at <strong>${usd(t.ssWageBase * 0.062)}</strong> (${usd(t.ssWageBase)} × 6.2%).
+              </p>
             </div>
 
             <div class="form-divider" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -2528,7 +2543,8 @@ function bindEvents(logged, goalSnap) {
   document.getElementById('chk-same-ein')?.addEventListener('change', (e) => {
     state.settings.tax.oviedoOsceolaSameEin = e.target.checked;
     scheduleSaveSettings();
-    toast('Updated W-2 EIN grouping');
+    toast(e.target.checked ? 'Grouped Oviedo & Osceola under 1 W-2 EIN' : 'Split Oviedo & Osceola into separate W-2 EINs');
+    render();
   });
 
   document.querySelectorAll('[data-fac-name]').forEach((inp) => {
