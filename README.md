@@ -30,7 +30,7 @@ Rates and shift lengths can be adjusted anytime under **Tax & Deductions**.
   - Solo comparison cards showing exact shifts & hours required at 100% Oviedo, 100% Osceola, or 100% VA
 - **Shift Log & Monthly Calendar**:
   - Track **Completed** vs **Scheduled** shifts, bonus/holiday differentials, and notes
-  - One-click status toggle, **Batch Add** for recurring shift blocks, CSV export, and JSON backup
+  - One-click status toggle, direct **Google Calendar sync** (VA & HCA/Qgenda), CSV export, and JSON backup
 
 ---
 

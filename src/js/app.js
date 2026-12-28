@@ -4,7 +4,7 @@
  * Modular Vanilla JS application with:
  * - Zero-jank live coupled sliders for the $200k after-tax goal tracker
  * - Exact 2026 & 2027 IRS Married Filing Jointly W-2 tax engine
- * - Full shift logger (table + monthly calendar + quick batch add)
+ * - Full shift logger (table + monthly calendar + Google Calendar sync)
  * - Automatic Cloudflare D1 sync with Gmail OAuth + seamless localStorage preview mode
  */
 
@@ -36,7 +36,7 @@ const state = {
   },
   calMonth: new Date().getMonth(), // 0..11
   menuOpen: false,
-  modal: null, // { type: 'shift'|'batch'|'calendar-sync', data }
+  modal: null, // { type: 'shift'|'calendar-sync', data }
   calendarConfig: { feeds: [], googleCalendars: [], rules: [], lastSyncedAt: null, googleConnected: false },
   googleCalList: null,
   googleCalError: '',
@@ -616,7 +616,6 @@ function renderOverviewTab(logged, goalSnap) {
       </div>
       <div class="head-actions">
         <button type="button" class="btn" id="btn-open-sync">${ICONS.sync} Sync Calendars</button>
-        <button type="button" class="btn" id="btn-open-batch">Batch Add Shifts</button>
         <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
       </div>
     </div>
@@ -1113,7 +1112,6 @@ function renderShiftsTab(logged) {
       </div>
       <div class="head-actions">
         <button type="button" class="btn" id="btn-export-csv">${ICONS.download} Export CSV</button>
-        <button type="button" class="btn" id="btn-open-batch">Batch Add</button>
         <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
       </div>
     </div>
@@ -1248,7 +1246,6 @@ function renderCalendarTab() {
       </div>
       <div class="head-actions">
         <button type="button" class="btn" id="btn-open-sync">${ICONS.sync} Sync Calendars</button>
-        <button type="button" class="btn" id="btn-open-batch">Batch Add</button>
         <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
       </div>
     </div>
@@ -1579,66 +1576,6 @@ function renderModal() {
               }
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary">${isEdit ? 'Save Changes' : 'Add Shift'}</button>
-            </div>
-          </form>
-        </div>
-      </div>
-    `;
-  }
-
-  if (type === 'batch') {
-    return `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-          <div class="modal-header">
-            <h2 class="modal-title" id="modal-title">Batch Add Shifts</h2>
-            <button type="button" class="icon-btn" id="modal-close" aria-label="Close">${ICONS.x}</button>
-          </div>
-          <form id="batch-form">
-            <div class="modal-body">
-              <p class="card-desc" style="margin-bottom:14px;">Quickly log multiple shifts at once for a single facility — great for entering a whole month's schedule.</p>
-              <div class="form-grid">
-                <div class="field full">
-                  <label for="bf-facility">Facility</label>
-                  <select id="bf-facility" class="select">
-                    ${state.settings.facilities
-                      .map((fac) => `<option value="${fac.id}">${esc(fac.name)} (${usdExact(fac.hourlyRate)}/hr · ${fac.shiftHours}h)</option>`)
-                      .join('')}
-                  </select>
-                </div>
-
-                <div class="field">
-                  <label for="bf-count">Number of Shifts</label>
-                  <input id="bf-count" type="number" min="1" max="100" value="4" class="input" required />
-                </div>
-
-                <div class="field">
-                  <label for="bf-status">Status</label>
-                  <select id="bf-status" class="select">
-                    <option value="scheduled">Scheduled</option>
-                    <option value="completed">Completed</option>
-                  </select>
-                </div>
-
-                <div class="field">
-                  <label for="bf-start">Starting Date</label>
-                  <input id="bf-start" type="date" class="input" value="${state.taxYear}-${String(new Date().getMonth() + 1).padStart(2, '0')}-01" required />
-                </div>
-
-                <div class="field">
-                  <label for="bf-spacing">Days Between Shifts</label>
-                  <input id="bf-spacing" type="number" min="1" max="30" value="7" class="input" required />
-                </div>
-
-                <div class="field full">
-                  <label for="bf-notes">Notes (applied to all)</label>
-                  <input id="bf-notes" type="text" class="input" placeholder="e.g. Monthly block" />
-                </div>
-              </div>
-            </div>
-            <div class="modal-footer">
-              <button type="button" class="btn" id="modal-cancel">Cancel</button>
-              <button type="submit" class="btn btn-primary">Add Shifts</button>
             </div>
           </form>
         </div>
@@ -2020,10 +1957,6 @@ function bindEvents(logged, goalSnap) {
 
   document.getElementById('btn-open-add')?.addEventListener('click', () => openAddShift());
   document.getElementById('btn-empty-add')?.addEventListener('click', () => openAddShift());
-  document.getElementById('btn-open-batch')?.addEventListener('click', () => {
-    state.modal = { type: 'batch', data: {} };
-    render();
-  });
 
   document.getElementById('btn-load-sample')?.addEventListener('click', async () => {
     const samples = buildSampleShifts(state.taxYear);
@@ -2431,42 +2364,6 @@ function bindEvents(logged, goalSnap) {
       }
       state.shifts.sort((a, b) => a.shiftDate.localeCompare(b.shiftDate));
       state.modal = null;
-      render();
-    });
-  }
-
-  // Batch add form
-  const batchForm = document.getElementById('batch-form');
-  if (batchForm) {
-    batchForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const f = getFacility(document.getElementById('bf-facility').value);
-      const count = Math.min(100, Math.max(1, Number(document.getElementById('bf-count').value) || 1));
-      const status = document.getElementById('bf-status').value;
-      const start = document.getElementById('bf-start').value;
-      const spacing = Math.max(1, Number(document.getElementById('bf-spacing').value) || 7);
-      const notes = document.getElementById('bf-notes').value.trim();
-
-      const [sy, sm, sd] = start.split('-').map(Number);
-      const items = [];
-      for (let i = 0; i < count; i++) {
-        const dt = new Date(sy, sm - 1, sd + i * spacing);
-        const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-        items.push({
-          taxYear: dt.getFullYear(),
-          facilityId: f.id,
-          shiftDate: iso,
-          hours: f.shiftHours,
-          hourlyRate: f.hourlyRate,
-          status,
-          differential: 0,
-          notes,
-        });
-      }
-      await client.bulkCreateShifts(items, state.taxYear);
-      await loadYear(state.taxYear);
-      state.modal = null;
-      toast(`Added ${count} ${f.shortName} shifts`);
       render();
     });
   }
