@@ -32,6 +32,9 @@ export const TAX_YEAR_DATA = {
     limitHsaSelf: 4400,
     limitHsaFamily: 8750,
     limitFsa: 3400,
+    childTaxCreditPerChild: 2200,
+    childTaxCreditRefundable: 1700,
+    ctcPhaseoutStartMfj: 400000,
   },
   2027: {
     year: 2027,
@@ -56,6 +59,9 @@ export const TAX_YEAR_DATA = {
     limitHsaSelf: 4500,
     limitHsaFamily: 9000,
     limitFsa: 3500,
+    childTaxCreditPerChild: 2300,
+    childTaxCreditRefundable: 1800,
+    ctcPhaseoutStartMfj: 400000,
   },
 };
 
@@ -190,7 +196,17 @@ export function calculateTaxes({
 
   // Federal Ordinary Income Tax (MFJ brackets)
   const fedResult = computeFederalBrackets(taxableIncome, cfg.bracketsMfj);
-  const rawCredits = clampNonNeg(taxSettings.taxCredits);
+  const numKids = Math.min(20, Math.floor(clampNonNeg(taxSettings.numKids)));
+  const ctcPerChild = cfg.childTaxCreditPerChild || 2200;
+  const ctcPhaseoutStart = cfg.ctcPhaseoutStartMfj || 400000;
+  const ctcBase = numKids * ctcPerChild;
+  const ctcPhaseoutReduction =
+    numKids > 0 && agi > ctcPhaseoutStart
+      ? Math.ceil((agi - ctcPhaseoutStart) / 1000) * 50
+      : 0;
+  const childTaxCredit = Math.max(0, ctcBase - ctcPhaseoutReduction);
+  const otherCredits = clampNonNeg(taxSettings.taxCredits);
+  const rawCredits = childTaxCredit + otherCredits;
   const federalTaxBeforeCredits = fedResult.totalTax;
   const creditsApplied = Math.min(federalTaxBeforeCredits, rawCredits);
   const federalTax = Math.max(0, federalTaxBeforeCredits - creditsApplied);
@@ -281,6 +297,12 @@ export function calculateTaxes({
     taxableIncome,
     // Taxes
     federalTaxBeforeCredits,
+    numKids,
+    ctcPerChild,
+    ctcBase,
+    ctcPhaseoutReduction,
+    childTaxCredit,
+    otherCredits,
     creditsApplied,
     federalTax,
     marginalRate: fedResult.marginalRate,

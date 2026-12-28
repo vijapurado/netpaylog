@@ -145,3 +145,20 @@ console.log('\nAll tests passed!');
   approx(y2028.netTakeHome, y2027.netTakeHome, 0.01, '2028 est matches 2027 brackets');
   console.log('✓ Dynamic future year (2028 est. using 2027 IRS brackets) verified');
 }
+
+// 7. Child Tax Credit (2026: $2,200/kid, 2027: $2,300/kid, MFJ phase-out > $400k at $50/$1k)
+{
+  const base26 = calculateTaxes({ grossIncome: 280000, taxYear: 2026 });
+  const twoKids26 = calculateTaxes({ grossIncome: 280000, taxYear: 2026, taxSettings: { numKids: 2 } });
+  approx(twoKids26.childTaxCredit, 4400, 0.01, '2026 CTC 2 kids');
+  approx(base26.federalTax - twoKids26.federalTax, 4400, 0.01, '2026 Fed tax reduced by $4,400');
+
+  const twoKids27 = calculateTaxes({ grossIncome: 280000, taxYear: 2027, taxSettings: { numKids: 2 } });
+  approx(twoKids27.childTaxCredit, 4600, 0.01, '2027 CTC 2 kids');
+
+  // Phase-out check: $450,000 AGI with 2 kids in 2026 -> $4,400 - (50 * $50) = $1,900
+  const phase26 = calculateTaxes({ grossIncome: 450000, taxYear: 2026, taxSettings: { numKids: 2 } });
+  approx(phase26.ctcPhaseoutReduction, 2500, 0.01, '2026 CTC phase-out at $450k');
+  approx(phase26.childTaxCredit, 1900, 0.01, '2026 CTC after phase-out at $450k');
+  console.log('✓ 2026 ($2,200) & 2027 ($2,300) Child Tax Credit + $400k phase-out verified');
+}

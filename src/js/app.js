@@ -665,20 +665,20 @@ function renderOverviewTab(logged, goalSnap) {
       <div class="kpi-card hero">
         <span class="kpi-label">Projected Net Take-Home (MFJ)</span>
         <span class="kpi-value">${usd(logged.taxAll.netTakeHome)}</span>
-        <span class="kpi-meta">${pct(progressPct / 100, 1)} of ${usd(targetNet)} goal · ${usd(logged.taxAll.netMonthly)}/mo</span>
+        <span class="kpi-meta">${pct(progressPct / 100, 1)} of ${usd(targetNet)} goal · ${usd(logged.taxAll.netMonthly)}/mo · ${(logged.totalCount / 12).toFixed(1)} shifts/mo</span>
         <div class="kpi-progress"><div class="kpi-progress-fill" style="width:${progressPct.toFixed(1)}%"></div></div>
       </div>
 
       <div class="kpi-card">
         <span class="kpi-label">Completed Shifts (YTD)</span>
         <span class="kpi-value">${usd(logged.completedGross)}</span>
-        <span class="kpi-meta">${logged.completedCount} shifts · ${num1(logged.completedHours)} hrs · est. ${usd(logged.taxCompleted.netTakeHome)} net</span>
+        <span class="kpi-meta">${logged.completedCount} shifts (${(logged.completedCount / (state.taxYear === new Date().getFullYear() ? Math.max(1, new Date().getMonth() + 1) : 12)).toFixed(1)}/mo) · ${num1(logged.completedHours)} hrs</span>
       </div>
 
       <div class="kpi-card">
         <span class="kpi-label">Scheduled Ahead</span>
         <span class="kpi-value">${usd(logged.scheduledGross)}</span>
-        <span class="kpi-meta">${logged.scheduledCount} shifts · ${num1(logged.scheduledHours)} hrs on books</span>
+        <span class="kpi-meta">${logged.scheduledCount} shifts · ${num1(logged.scheduledHours)} hrs · ${(logged.totalCount / 12).toFixed(1)}/mo total</span>
       </div>
 
       <div class="kpi-card">
@@ -709,10 +709,10 @@ function renderOverviewTab(logged, goalSnap) {
               </div>
               <div class="fac-mini-val">${usd(st.totalGross)}</div>
               <div class="fac-mini-counts">
-                ${st.completedCount} done · ${st.scheduledCount} scheduled · ${num1(st.totalHours)} hrs
+                ${st.completedCount} done · ${st.scheduledCount} scheduled · ${(st.totalCount / 12).toFixed(1)}/mo avg
               </div>
               <div class="fac-mini-counts" style="color:var(--ink-muted);font-size:11.5px;">
-                ${f.shiftHours}h shift = ${usd(perShift)} gross
+                ${num1(st.totalHours)} hrs · ${f.shiftHours}h shift = ${usd(perShift)} gross
               </div>
             </div>
           `;
@@ -869,7 +869,7 @@ function renderGoalCard(logged, goalSnap) {
 
                 <div class="slider-meta">
                   <span data-fac-meta-left="${f.id}">
-                    <strong>${count} shifts</strong>${exactNote} · ${num0(hrs)} hrs · ${usd(gross)} gross
+                    <strong>${count} shifts</strong> (${(count / 12).toFixed(1)}/mo)${exactNote} · ${num0(hrs)} hrs · ${usd(gross)} gross
                   </span>
                   <span data-fac-meta-right="${f.id}">
                     Est. <strong>${usdExact(effNetHr)}/hr</strong> net · Logged: ${logged.byFacility[f.id].completedCount} done / ${logged.byFacility[f.id].scheduledCount} sched
@@ -967,7 +967,7 @@ function renderTaxSummaryCard(t, extraHtml = '') {
         <div class="ledger-row">
           <span class="ledger-label">
             <span class="legend-dot" style="background:var(--tax-fed);margin:0;"></span>
-            <span>Federal Income Tax<span class="ledger-sub">Effective ${pct(t.effectiveFederalRate, 1)} · Marginal ${pct(t.marginalRate, 0)}${t.creditsApplied > 0 ? ` · −${usd(t.creditsApplied)} credits` : ''}</span></span>
+            <span>Federal Income Tax<span class="ledger-sub">Effective ${pct(t.effectiveFederalRate, 1)} · Marginal ${pct(t.marginalRate, 0)}${t.creditsApplied > 0 ? ` · −${usd(t.creditsApplied)} ${t.childTaxCredit > 0 && t.otherCredits === 0 ? `Child Tax Credit (${t.numKids})` : 'credits'}` : ''}</span></span>
           </span>
           <span class="ledger-val neg">−${usd(t.federalTax)}</span>
         </div>
@@ -1101,7 +1101,7 @@ function updateGoalLiveDOM(changedId) {
 
     const left = document.querySelector(`[data-fac-meta-left="${f.id}"]`);
     if (left) {
-      left.innerHTML = `<strong>${count} shifts</strong>${exactNote} · ${num0(count * f.shiftHours)} hrs · ${usd(g)} gross`;
+      left.innerHTML = `<strong>${count} shifts</strong> (${(count / 12).toFixed(1)}/mo)${exactNote} · ${num0(count * f.shiftHours)} hrs · ${usd(g)} gross`;
     }
     const right = document.querySelector(`[data-fac-meta-right="${f.id}"]`);
     if (right) {
@@ -1279,11 +1279,13 @@ function renderCalendarTab() {
     cells.push({ day: cells.length - startDow - daysInMonth + 1, outside: true, iso: null });
   }
 
+  const yearTotalShifts = state.shifts.length;
+
   return `
     <div class="page-head">
       <div>
         <h1 class="page-title">${state.taxYear} Shift Calendar</h1>
-        <p class="page-subtitle">Click any date to log a shift · Solid badge = completed · Dashed = scheduled</p>
+        <p class="page-subtitle">Year avg: <strong>${(yearTotalShifts / 12).toFixed(1)} shifts/mo</strong> (${yearTotalShifts} total) · Click any date to log · Solid = completed · Dashed = scheduled</p>
       </div>
       <div class="head-actions">
         <button type="button" class="btn" id="btn-open-sync">${ICONS.sync} Sync Calendars</button>
@@ -1413,7 +1415,12 @@ function renderTaxesTab(logged) {
             </div>
 
             <div class="field">
-              <label for="tax-credits">Federal Tax Credits <span class="field-hint">e.g. Child Tax Credit</span></label>
+              <label for="tax-num-kids">Qualifying Kids (under 17) <span class="field-hint" id="ctc-live-hint">${t.numKids > 0 ? `${usd(t.childTaxCredit)} credit${t.ctcPhaseoutReduction > 0 ? ` (−${usd(t.ctcPhaseoutReduction)} phase-out)` : ''}` : `${usd(t.ctcPerChild)}/child`}</span></label>
+              <input type="number" id="tax-num-kids" class="input tabular" min="0" max="20" step="1" data-tax-field="numKids" value="${tax.numKids || 0}" />
+            </div>
+
+            <div class="field">
+              <label for="tax-credits">Other Federal Tax Credits <span class="field-hint">Non-CTC ($)</span></label>
               <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-credits" class="input" min="0" step="100" data-tax-field="taxCredits" value="${tax.taxCredits}" /></div>
             </div>
 
@@ -1540,7 +1547,7 @@ function renderTaxesTab(logged) {
 
           <div class="ledger-rows" style="margin-top:16px;">
             <div class="ledger-row">
-              <span class="ledger-label">Federal Income Tax</span>
+              <span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}</span>
               <span class="ledger-val">−${usd(t.federalTax)}</span>
             </div>
             <div class="ledger-row">
@@ -2351,9 +2358,16 @@ function bindEvents(logged, goalSnap) {
       scheduleSaveSettings();
       // Update sticky bracket summary in place without losing focus
       const updatedStats = computeLoggedStats();
+      const t = updatedStats.taxAll;
+      const ctcHint = document.getElementById('ctc-live-hint');
+      if (ctcHint) {
+        ctcHint.textContent =
+          t.numKids > 0
+            ? `${usd(t.childTaxCredit)} credit${t.ctcPhaseoutReduction > 0 ? ` (−${usd(t.ctcPhaseoutReduction)} phase-out)` : ''}`
+            : `${usd(t.ctcPerChild)}/child`;
+      }
       const box = document.getElementById('taxes-tab-summary');
       if (box) {
-        const t = updatedStats.taxAll;
         const rowsHtml = `
           <h2 class="card-title" style="margin-bottom:4px;">${state.taxYear} Federal Bracket Breakdown</h2>
           <p class="card-desc" style="margin-bottom:10px;">Logged shifts taxable income: <strong>${usd(t.taxableIncome)}</strong></p>
@@ -2371,7 +2385,7 @@ function bindEvents(logged, goalSnap) {
               .join('')}
           </div>
           <div class="ledger-rows" style="margin-top:16px;">
-            <div class="ledger-row"><span class="ledger-label">Federal Income Tax</span><span class="ledger-val">−${usd(t.federalTax)}</span></div>
+            <div class="ledger-row"><span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}</span><span class="ledger-val">−${usd(t.federalTax)}</span></div>
             <div class="ledger-row"><span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span><span class="ledger-val">−${usd(t.socialSecurity)}</span></div>
             <div class="ledger-row"><span class="ledger-label">Medicare + Add’l Medicare</span><span class="ledger-val">−${usd(t.totalMedicare)}</span></div>
             <div class="ledger-row total"><span class="ledger-label">Projected Net Take-Home</span><span class="ledger-val net">${usd(t.netTakeHome)}</span></div>

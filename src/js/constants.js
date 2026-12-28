@@ -53,7 +53,8 @@ export const DEFAULT_TAX_SETTINGS = {
   preTaxOther: 0, // Other pre-tax federal deductions (e.g., 457b / traditional TSP)
   postTaxRoth: 0, // Roth 401(k)/TSP or post-tax IRA (reduces cash take-home, NOT taxable income)
   postTaxOther: 0, // Disability, life insurance, union dues, parking, etc.
-  taxCredits: 0, // e.g., Child Tax Credit ($2,200/$2,300 per child)
+  numKids: 0, // Qualifying children under 17 (auto-computes IRS Child Tax Credit + phase-out)
+  taxCredits: 0, // Additional other federal tax credits ($)
   stateTaxRate: 0, // Florida = 0%
   localTaxRate: 0,
   additionalWithholding: 0, // Extra annual Form W-4 Step 4(c) withholding (informational cash check)
