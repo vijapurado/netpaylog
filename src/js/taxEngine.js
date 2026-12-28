@@ -250,11 +250,8 @@ export function calculateTaxes({
   // Primary-only attribution (used when viewing "Your W-2 take-home" vs household)
   const totalFica = totalSocialSecurity + totalMedicare;
 
-  // State tax (Florida = 0% default)
-  const stateRate = clampNonNeg(taxSettings.stateTaxRate) / 100;
-  const stateTax = agi * stateRate;
-
-  const totalTaxes = federalTax + totalFica + stateTax;
+  // Federal + FICA only (Florida has no state income tax)
+  const totalTaxes = federalTax + totalFica;
 
   // Net cash take-home after ALL taxes AND pre-tax + post-tax payroll deductions
   const netHouseholdTakeHome =
@@ -316,7 +313,6 @@ export function calculateTaxes({
     additionalMedicare: additionalMedicareTax,
     totalMedicare,
     totalFica,
-    stateTax,
     totalTaxes,
     // Net Take-Home
     netTakeHome,

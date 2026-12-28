@@ -653,7 +653,7 @@ function renderOverviewTab(logged, goalSnap) {
     <div class="page-head">
       <div>
         <h1 class="page-title">${state.taxYear} Take-Home &amp; Goal Planner</h1>
-        <p class="page-subtitle">Married Filing Jointly · ${state.settings.tax.stateTaxRate > 0 ? `${state.settings.tax.stateTaxRate}% state tax` : 'Florida (0% state tax)'} · ${logged.taxAll.isEstimated ? `Est. using ${logged.taxAll.basedOnYear} IRS brackets` : `Live IRS ${state.taxYear} brackets`}</p>
+        <p class="page-subtitle">Married Filing Jointly · Florida (0% state tax) · ${logged.taxAll.isEstimated ? `Est. using ${logged.taxAll.basedOnYear} IRS brackets` : `Live IRS ${state.taxYear} brackets`}</p>
       </div>
       <div class="head-actions">
         <button type="button" class="btn" id="btn-open-sync">${ICONS.sync} Sync Calendars</button>
@@ -931,7 +931,6 @@ function renderTaxSummaryCard(t, extraHtml = '') {
         <div class="wf-seg" style="width:${pctSafe(t.postTaxTotal).toFixed(2)}%;background:var(--tax-posttax)" title="Post-Tax Deductions"></div>
         <div class="wf-seg" style="width:${pctSafe(t.federalTax).toFixed(2)}%;background:var(--tax-fed)" title="Federal Income Tax"></div>
         <div class="wf-seg" style="width:${pctSafe(t.totalFica).toFixed(2)}%;background:var(--tax-fica)" title="FICA (SS + Medicare)"></div>
-        <div class="wf-seg" style="width:${pctSafe(t.stateTax).toFixed(2)}%;background:var(--tax-state)" title="State Tax"></div>
       </div>
 
       <div class="ledger-rows">
@@ -985,17 +984,6 @@ function renderTaxSummaryCard(t, extraHtml = '') {
           </span>
           <span class="ledger-val neg">−${usd(t.totalMedicare)}</span>
         </div>
-        ${
-          t.stateTax > 0
-            ? `<div class="ledger-row">
-                 <span class="ledger-label">
-                   <span class="legend-dot" style="background:var(--tax-state);margin:0;"></span>
-                   <span>State Tax</span>
-                 </span>
-                 <span class="ledger-val neg">−${usd(t.stateTax)}</span>
-               </div>`
-            : ''
-        }
         ${
           t.postTaxTotal > 0
             ? `<div class="ledger-row">
@@ -1346,7 +1334,7 @@ function renderTaxesTab(logged) {
     <div class="page-head">
       <div>
         <h1 class="page-title">${state.taxYear} Tax &amp; Deductions</h1>
-        <p class="page-subtitle">Customize Married Filing Jointly deductions, spouse W-2 income, state tax, and facility rates.</p>
+        <p class="page-subtitle">Customize Married Filing Jointly deductions, spouse W-2 income, kids/credits, and facility rates. Florida has 0% state income tax.</p>
       </div>
       <div class="head-actions">
         <button type="button" class="btn" id="btn-reset-rates">Reset Default Rates</button>
@@ -1410,7 +1398,7 @@ function renderTaxesTab(logged) {
             </div>
 
             <div class="field">
-              <label for="tax-other-inc">Other Ordinary Income <span class="field-hint">Interest / bonus</span></label>
+              <label for="tax-other-inc" title="Taxed at ordinary federal brackets with NO FICA/SE tax. Use for HYSA/CD/T-bill interest, non-qualified dividends, or short-term capital gains. Do not enter W-2 wages, 1099-NEC (self-employment tax not modeled), or qualified dividends/long-term gains (lower tax rates).">Other Ordinary Income <span class="field-hint">Interest / non-qual. div.</span></label>
               <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-other-inc" class="input" min="0" step="500" data-tax-field="otherHouseholdIncome" value="${tax.otherHouseholdIncome}" /></div>
             </div>
 
@@ -1419,14 +1407,9 @@ function renderTaxesTab(logged) {
               <input type="number" id="tax-num-kids" class="input tabular" min="0" max="20" step="1" data-tax-field="numKids" value="${tax.numKids || 0}" />
             </div>
 
-            <div class="field">
+            <div class="field full">
               <label for="tax-credits">Other Federal Tax Credits <span class="field-hint">Non-CTC ($)</span></label>
               <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-credits" class="input" min="0" step="100" data-tax-field="taxCredits" value="${tax.taxCredits}" /></div>
-            </div>
-
-            <div class="field">
-              <label for="tax-state">State Income Tax Rate <span class="field-hint">Florida = 0%</span></label>
-              <div class="input-money has-suffix"><input type="number" id="tax-state" class="input" min="0" max="15" step="0.1" data-tax-field="stateTaxRate" value="${tax.stateTaxRate}" /><span class="suffix">%</span></div>
             </div>
 
             <div class="field full">

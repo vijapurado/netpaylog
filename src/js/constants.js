@@ -43,7 +43,7 @@ export const DEFAULT_TAX_SETTINGS = {
   filingStatus: 'mfj', // Married Filing Jointly
   spouseGrossW2: 0,
   spousePreTax: 0,
-  otherHouseholdIncome: 0, // Bonus / interest / supplemental ordinary income
+  otherHouseholdIncome: 0, // Interest, non-qualified dividends, short-term gains (no FICA/SE tax)
   useStandardDeduction: true,
   itemizedDeduction: 0,
   preTax401k: 0,
@@ -55,7 +55,6 @@ export const DEFAULT_TAX_SETTINGS = {
   postTaxOther: 0, // Disability, life insurance, union dues, parking, etc.
   numKids: 0, // Qualifying children under 17 (auto-computes IRS Child Tax Credit + phase-out)
   taxCredits: 0, // Additional other federal tax credits ($)
-  stateTaxRate: 0, // Florida = 0%
   additionalWithholding: 0, // Extra annual Form W-4 Step 4(c) withholding (informational cash check)
   oviedoOsceolaSameEin: false, // Toggle if Oviedo & Osceola share the same W-2 employer EIN
 };

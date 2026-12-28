@@ -4,7 +4,7 @@
  * Given a target annual net take-home (default $200,000), fixed shift counts for
  * two facilities, and a designated "balancer" facility, solves for the exact number
  * of shifts needed at the balancer facility using binary search against the real
- * MFJ federal + FICA + state tax engine.
+ * MFJ federal + FICA tax engine.
  */
 
 import { calculateTaxes } from './taxEngine.js';
