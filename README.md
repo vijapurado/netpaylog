@@ -23,7 +23,7 @@ Rates and shift lengths can be adjusted anytime under **Tax & Deductions**.
   - Medicare `1.45%` + **Additional Medicare Tax (`0.9%` over `$250,000` MFJ)**
   - Pre-tax deductions: Traditional `401(k)/403(b)/TSP`, `HSA`, Health/Dental/Vision (`Sec. 125`), `FSA`, other pre-tax (`457b`)
   - Post-tax deductions: Roth `401(k)` / disability / dues (reduces cash take-home without altering taxable income)
-  - Optional spouse W-2 income, other ordinary income, federal credits (e.g. Child Tax Credit), and state/local tax % (defaults to `0%` Florida)
+  - Optional spouse W-2 income, other ordinary income, federal credits (e.g. Child Tax Credit), and state tax % (defaults to `0%` Florida)
 - **Coupled After-Tax Goal Tracker (`$200,000` default)**:
   - Designate any facility as **Auto-Balance** — dragging another facility's slider down immediately raises the balancing facility via binary search against the exact MFJ tax engine to keep your after-tax take-home at your target
   - Plan modes: **Full Year Plan**, **Remaining After Completed**, or **Beyond All Scheduled**

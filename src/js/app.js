@@ -931,7 +931,7 @@ function renderTaxSummaryCard(t, extraHtml = '') {
         <div class="wf-seg" style="width:${pctSafe(t.postTaxTotal).toFixed(2)}%;background:var(--tax-posttax)" title="Post-Tax Deductions"></div>
         <div class="wf-seg" style="width:${pctSafe(t.federalTax).toFixed(2)}%;background:var(--tax-fed)" title="Federal Income Tax"></div>
         <div class="wf-seg" style="width:${pctSafe(t.totalFica).toFixed(2)}%;background:var(--tax-fica)" title="FICA (SS + Medicare)"></div>
-        <div class="wf-seg" style="width:${pctSafe(t.stateTax + t.localTax).toFixed(2)}%;background:var(--tax-state)" title="State/Local Tax"></div>
+        <div class="wf-seg" style="width:${pctSafe(t.stateTax).toFixed(2)}%;background:var(--tax-state)" title="State Tax"></div>
       </div>
 
       <div class="ledger-rows">
@@ -986,13 +986,13 @@ function renderTaxSummaryCard(t, extraHtml = '') {
           <span class="ledger-val neg">−${usd(t.totalMedicare)}</span>
         </div>
         ${
-          t.stateTax + t.localTax > 0
+          t.stateTax > 0
             ? `<div class="ledger-row">
                  <span class="ledger-label">
                    <span class="legend-dot" style="background:var(--tax-state);margin:0;"></span>
-                   <span>State &amp; Local Tax</span>
+                   <span>State Tax</span>
                  </span>
-                 <span class="ledger-val neg">−${usd(t.stateTax + t.localTax)}</span>
+                 <span class="ledger-val neg">−${usd(t.stateTax)}</span>
                </div>`
             : ''
         }
@@ -1424,14 +1424,9 @@ function renderTaxesTab(logged) {
               <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-credits" class="input" min="0" step="100" data-tax-field="taxCredits" value="${tax.taxCredits}" /></div>
             </div>
 
-            <div class="field">
-              <label for="tax-state">State Income Tax Rate <span class="field-hint">FL = 0%</span></label>
+            <div class="field full">
+              <label for="tax-state">State Income Tax Rate <span class="field-hint">Florida = 0%</span></label>
               <div class="input-money has-suffix"><input type="number" id="tax-state" class="input" min="0" max="15" step="0.1" data-tax-field="stateTaxRate" value="${tax.stateTaxRate}" /><span class="suffix">%</span></div>
-            </div>
-
-            <div class="field">
-              <label for="tax-local">Local / City Tax Rate</label>
-              <div class="input-money has-suffix"><input type="number" id="tax-local" class="input" min="0" max="5" step="0.1" data-tax-field="localTaxRate" value="${tax.localTaxRate}" /><span class="suffix">%</span></div>
             </div>
 
             <div class="field full">

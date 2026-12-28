@@ -56,7 +56,6 @@ export const DEFAULT_TAX_SETTINGS = {
   numKids: 0, // Qualifying children under 17 (auto-computes IRS Child Tax Credit + phase-out)
   taxCredits: 0, // Additional other federal tax credits ($)
   stateTaxRate: 0, // Florida = 0%
-  localTaxRate: 0,
   additionalWithholding: 0, // Extra annual Form W-4 Step 4(c) withholding (informational cash check)
   oviedoOsceolaSameEin: false, // Toggle if Oviedo & Osceola share the same W-2 employer EIN
 };
