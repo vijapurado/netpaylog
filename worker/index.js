@@ -1183,9 +1183,24 @@ async function applyNormalizedEventsToDb({
   const feedPrefix = `cal_${await shortHexHash(feedKey, 10)}_`;
   const now = Date.now();
 
+  // Load existing rows for this feed first so we can preserve manual edits (1.5x differential,
+  // notes, custom hours/rate) even if Google Calendar / Qgenda rotates event UIDs between syncs.
+  const existingRes = await env.DB.prepare(
+    `SELECT id, facility_id, shift_date, hours, hourly_rate, status, differential, notes, created_at
+     FROM shifts
+     WHERE user_email = ? AND tax_year = ? AND id LIKE ?
+     ORDER BY created_at ASC`
+  )
+    .bind(session.email, year, `${feedPrefix}%`)
+    .all();
+
+  const existingRows = existingRes.results || [];
+  const existingById = new Map(existingRows.map((r) => [r.id, r]));
+
   const stmts = [];
   const activeIds = new Set();
   const unmatchedMap = new Map();
+  const resolvedEvents = [];
   let matchedCount = 0;
   let ignoredCount = 0;
 
@@ -1219,8 +1234,6 @@ async function applyNormalizedEventsToDb({
 
     const uidHash = await shortHexHash(ev.uid, 16);
     const shiftId = `${feedPrefix}${uidHash}`;
-    activeIds.add(shiftId);
-
     const hours =
       hoursMode === 'event' && ev.durationHours && ev.durationHours > 0
         ? ev.durationHours
@@ -1228,6 +1241,66 @@ async function applyNormalizedEventsToDb({
     const status = ev.shiftDate < todayEt ? 'completed' : 'scheduled';
     const noteBase = `${ev.summary}${feedLabel ? ` (${feedLabel})` : ''}`.slice(0, 380);
 
+    resolvedEvents.push({
+      shiftId,
+      fac,
+      shiftDate: ev.shiftDate,
+      hours,
+      status,
+      noteBase,
+    });
+  }
+
+  // Pass 1: exact ID matches — update only calendar-managed fields in place
+  const newEvents = [];
+  for (const ev of resolvedEvents) {
+    if (existingById.has(ev.shiftId) && !activeIds.has(ev.shiftId)) {
+      activeIds.add(ev.shiftId);
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE shifts
+           SET tax_year = ?, facility_id = ?, shift_date = ?, status = ?, updated_at = ?
+           WHERE id = ? AND user_email = ?`
+        ).bind(year, ev.fac.id, ev.shiftDate, ev.status, now, ev.shiftId, session.email)
+      );
+      matchedCount += 1;
+    } else {
+      newEvents.push(ev);
+    }
+  }
+
+  // Pass 2: fallback-match rotated event IDs by (facility_id, shift_date), preferring edited rows
+  const remainingByFacDate = new Map();
+  for (const row of existingRows) {
+    if (activeIds.has(row.id)) continue;
+    const key = `${row.facility_id}|${row.shift_date}`;
+    const bucket = remainingByFacDate.get(key) || [];
+    bucket.push(row);
+    remainingByFacDate.set(key, bucket);
+  }
+  for (const bucket of remainingByFacDate.values()) {
+    bucket.sort((a, b) => Math.abs(Number(b.differential) || 0) - Math.abs(Number(a.differential) || 0));
+  }
+
+  for (const ev of newEvents) {
+    const key = `${ev.fac.id}|${ev.shiftDate}`;
+    const bucket = remainingByFacDate.get(key);
+    if (bucket && bucket.length > 0) {
+      const reused = bucket.shift();
+      activeIds.add(reused.id);
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE shifts
+           SET tax_year = ?, facility_id = ?, shift_date = ?, status = ?, updated_at = ?
+           WHERE id = ? AND user_email = ?`
+        ).bind(year, ev.fac.id, ev.shiftDate, ev.status, now, reused.id, session.email)
+      );
+      matchedCount += 1;
+      continue;
+    }
+
+    // Pass 3: genuinely new shift from calendar
+    activeIds.add(ev.shiftId);
     stmts.push(
       env.DB.prepare(
         `INSERT INTO shifts
@@ -1241,16 +1314,16 @@ async function applyNormalizedEventsToDb({
            updated_at = excluded.updated_at
          WHERE shifts.user_email = excluded.user_email`
       ).bind(
-        shiftId,
+        ev.shiftId,
         session.email,
         year,
-        fac.id,
+        ev.fac.id,
         ev.shiftDate,
-        hours,
-        Number(fac.hourlyRate) || 0,
-        status,
+        ev.hours,
+        Number(ev.fac.hourlyRate) || 0,
+        ev.status,
         0,
-        noteBase,
+        ev.noteBase,
         now,
         now
       )
@@ -1263,14 +1336,9 @@ async function applyNormalizedEventsToDb({
   }
 
   let prunedCount = 0;
-  if (pruneMissing) {
-    const existingRes = await env.DB.prepare(
-      'SELECT id FROM shifts WHERE user_email = ? AND tax_year = ? AND id LIKE ?'
-    )
-      .bind(session.email, year, `${feedPrefix}%`)
-      .all();
-
-    const toDelete = (existingRes.results || [])
+  // Guard against transient empty calendar responses wiping out synced shifts
+  if (pruneMissing && events.length > 0) {
+    const toDelete = existingRows
       .map((r) => r.id)
       .filter((id) => !activeIds.has(id));
 

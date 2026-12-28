@@ -1275,7 +1275,7 @@ function renderShiftsTab(logged) {
                            </td>
                            <td class="num-col">${num1(s.hours)}</td>
                            <td class="num-col mono" style="font-size:12.5px;">${usdExact(s.hourlyRate)}</td>
-                           <td class="num-col">${s.differential ? usd(s.differential) : '—'}</td>
+                           <td class="num-col">${s.differential ? `${isTimeAndHalfShift(s) ? '<span class="pill-ok" style="margin-right:5px;padding:1px 6px;font-size:10.5px;">1.5×</span>' : ''}${usd(s.differential)}` : '—'}</td>
                            <td class="num-col" style="font-weight:700;">${usd(g)}</td>
                            <td style="color:var(--ink-secondary);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.notes || '')}</td>
                            <td class="num-col">
@@ -2423,10 +2423,14 @@ function bindEvents(logged, goalSnap) {
       const s = state.shifts.find((x) => x.id === btn.dataset.toggleStatus);
       if (!s) return;
       const updated = { ...s, status: s.status === 'completed' ? 'scheduled' : 'completed' };
-      await client.updateShift(updated);
-      Object.assign(s, updated);
-      toast(`Marked ${updated.status}`);
-      render();
+      try {
+        await client.updateShift(updated);
+        Object.assign(s, updated);
+        toast(`Marked ${updated.status}`);
+        render();
+      } catch (err) {
+        toast(err?.message || 'Could not update shift status');
+      }
     });
   });
 
@@ -2624,6 +2628,7 @@ function bindEvents(logged, goalSnap) {
 
     shiftForm.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = shiftForm.querySelector('button[type="submit"]');
       const shiftDate = document.getElementById('sf-date').value;
       const shiftYear = Number(shiftDate.slice(0, 4)) || state.taxYear;
       const payload = {
@@ -2638,23 +2643,30 @@ function bindEvents(logged, goalSnap) {
         notes: document.getElementById('sf-notes').value.trim(),
       };
 
-      if (payload.id) {
-        const updated = await client.updateShift(payload);
-        const idx = state.shifts.findIndex((x) => x.id === updated.id);
-        if (idx !== -1) state.shifts[idx] = updated;
-        toast('Shift updated');
-      } else {
-        const created = await client.createShift(payload);
-        if (created.taxYear === state.taxYear) {
-          state.shifts.push(created);
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        if (payload.id) {
+          const updated = await client.updateShift(payload);
+          const idx = state.shifts.findIndex((x) => x.id === updated.id);
+          if (idx !== -1) state.shifts[idx] = updated;
+          toast(is15xChk?.checked ? 'Shift updated (1.5× saved)' : 'Shift updated');
         } else {
-          toast(`Saved to ${created.taxYear} calendar`);
+          const created = await client.createShift(payload);
+          if (created.taxYear === state.taxYear) {
+            state.shifts.push(created);
+          } else {
+            toast(`Saved to ${created.taxYear} calendar`);
+          }
+          toast('Shift added');
         }
-        toast('Shift added');
+        state.shifts.sort((a, b) => a.shiftDate.localeCompare(b.shiftDate));
+        state.modal = null;
+        render();
+      } catch (err) {
+        toast(err?.message || 'Could not save shift');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
-      state.shifts.sort((a, b) => a.shiftDate.localeCompare(b.shiftDate));
-      state.modal = null;
-      render();
     });
   }
 
