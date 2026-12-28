@@ -626,7 +626,7 @@ function render() {
             ? renderShiftsTab(logged)
             : state.activeTab === 'calendar'
               ? renderCalendarTab()
-              : renderTaxesTab(logged)
+              : renderTaxesTab(logged, goalSnap)
       }
     </main>
 
@@ -1346,10 +1346,112 @@ function renderCalendarTab() {
 
 /* ---------------- Tab 4: Tax & Deductions ---------------- */
 
-function renderTaxesTab(logged) {
+function renderTaxesTabSummaryInner(t) {
+  const isPlan = state.taxViewSource === 'plan';
+  const sourceLabel = isPlan ? 'Goal plan' : 'Logged shifts';
+  const slices = t.qualDivSlices || { zeroSlice: 0, fifteenSlice: 0, twentySlice: 0, topRate: 0 };
+  const qualTaxed = Number(t.qualTaxedAmount) || 0;
+  const qualDenom = qualTaxed > 0 ? qualTaxed : Math.max(1, t.qualifiedDividends || 0);
+  const qualCap = t.qualDivBracketsMfj?.zeroUpTo || 98900;
+  const qualRows = [
+    { label: '0%', amount: slices.zeroSlice, tax: 0 },
+    { label: '15%', amount: slices.fifteenSlice, tax: slices.fifteenSlice * 0.15 },
+    { label: '20%', amount: slices.twentySlice, tax: slices.twentySlice * 0.2 },
+  ];
+  const qualSectionHtml =
+    t.qualifiedDividends > 0
+      ? `
+        <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--line);">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <span style="font-size:12px;font-weight:700;color:var(--ink);">Qualified Dividends (0% / 15% / 20%)</span>
+            <span style="font-size:12px;color:var(--ink-muted);" class="tabular">${usd(t.qualifiedDivTax)} tax</span>
+          </div>
+          <div class="bracket-list">
+            ${qualRows
+              .map((q) => {
+                const fill = Math.min(100, (q.amount / qualDenom) * 100);
+                return `
+                  <div class="bracket-row" title="${usd(q.amount)} qualified dividends taxed at ${q.label}">
+                    <span class="bracket-rate">${q.label}</span>
+                    <div class="bracket-track"><div class="bracket-fill" style="width:${fill.toFixed(1)}%;background:var(--accent);"></div></div>
+                    <span class="bracket-tax">${usd(q.tax)}</span>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+          ${
+            t.qualifiedDivTax <= 0
+              ? `<p class="field-hint" style="margin-top:6px;line-height:1.35;">Taxed at <strong>0%</strong> because ${sourceLabel.toLowerCase()} taxable income (<strong>${usd(t.taxableIncome)}</strong>) is at or below the <strong>${usd(qualCap)}</strong> MFJ cap.${!isPlan ? ' Switch to <strong>Goal Plan</strong> above to preview your full-year rate.' : ''}</p>`
+              : qualTaxed < t.qualifiedDividends
+                ? `<p class="field-hint" style="margin-top:6px;line-height:1.35;">${usd(t.qualifiedDividends - qualTaxed)} absorbed by standard/itemized deduction; ${usd(qualTaxed)} stacked above ordinary income.</p>`
+                : ''
+          }
+        </div>
+      `
+      : '';
+
+  return `
+    <div class="card-title-row" style="align-items:flex-start;margin-bottom:6px;gap:10px;">
+      <div>
+        <h2 class="card-title" style="margin-bottom:2px;">${state.taxYear} Federal Bracket Breakdown</h2>
+        <p class="card-desc">${sourceLabel} taxable income: <strong>${usd(t.taxableIncome)}</strong>${t.qualifiedDividends > 0 ? `<br><span style="font-size:12px;">Ordinary ${usd(t.ordinaryTaxable)} · Qual. div. ${usd(qualTaxed)}</span>` : ''}</p>
+      </div>
+      <div class="segmented" role="group" aria-label="Tax calculation source" style="flex-shrink:0;">
+        <button type="button" class="seg-btn ${!isPlan ? 'active' : ''}" data-tax-src="logged">Logged</button>
+        <button type="button" class="seg-btn ${isPlan ? 'active' : ''}" data-tax-src="plan">Goal Plan</button>
+      </div>
+    </div>
+
+    <div class="bracket-list">
+      ${t.brackets
+        .map(
+          (b) => `
+            <div class="bracket-row" title="${usd(b.taxableAmount)} taxed at ${pct(b.rate, 0)}">
+              <span class="bracket-rate">${pct(b.rate, 0)}</span>
+              <div class="bracket-track"><div class="bracket-fill" style="width:${b.fillPct.toFixed(1)}%"></div></div>
+              <span class="bracket-tax">${usd(b.tax)}</span>
+            </div>
+          `
+        )
+        .join('')}
+    </div>
+
+    ${qualSectionHtml}
+
+    <div class="ledger-rows" style="margin-top:16px;">
+      <div class="ledger-row">
+        <span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}${t.qualifiedDividends > 0 ? `<span class="ledger-sub">Incl. ${usd(t.qualifiedDivTax)} qualified div. tax (${pct(t.qualDivTopRate, 0)})</span>` : ''}</span>
+        <span class="ledger-val">−${usd(t.federalTax)}</span>
+      </div>
+      ${
+        t.niitTax > 0
+          ? `<div class="ledger-row">
+               <span class="ledger-label">NIIT (3.8% &gt; $250k MAGI)</span>
+               <span class="ledger-val">−${usd(t.niitTax)}</span>
+             </div>`
+          : ''
+      }
+      <div class="ledger-row">
+        <span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span>
+        <span class="ledger-val">−${usd(t.socialSecurity)}</span>
+      </div>
+      <div class="ledger-row">
+        <span class="ledger-label">Medicare + Add’l Medicare</span>
+        <span class="ledger-val">−${usd(t.totalMedicare)}</span>
+      </div>
+      <div class="ledger-row total">
+        <span class="ledger-label">Projected Net Take-Home${t.dividendsReinvested && t.totalDividends > 0 ? `<span class="ledger-sub">After ${usd(t.dividendTaxBill)} reinvested div. tax bill</span>` : ''}</span>
+        <span class="ledger-val net">${usd(t.netTakeHome)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderTaxesTab(logged, goalSnap) {
   const cfg = getTaxYearConfig(state.taxYear);
   const tax = state.settings.tax;
-  const t = logged.taxAll;
+  const t = state.taxViewSource === 'plan' && goalSnap ? goalSnap.taxPlan : logged.taxAll;
 
   return `
     <div class="page-head">
@@ -1552,49 +1654,7 @@ function renderTaxesTab(logged) {
 
       <div class="sticky-summary" style="display:flex;flex-direction:column;gap:20px;">
         <section class="surface card-pad" id="taxes-tab-summary">
-          <h2 class="card-title" style="margin-bottom:4px;">${state.taxYear} Federal Bracket Breakdown</h2>
-          <p class="card-desc" style="margin-bottom:10px;">Logged shifts taxable income: <strong>${usd(t.taxableIncome)}</strong></p>
-
-          <div class="bracket-list">
-            ${t.brackets
-              .map(
-                (b) => `
-                  <div class="bracket-row" title="${usd(b.taxableAmount)} taxed at ${pct(b.rate, 0)}">
-                    <span class="bracket-rate">${pct(b.rate, 0)}</span>
-                    <div class="bracket-track"><div class="bracket-fill" style="width:${b.fillPct.toFixed(1)}%"></div></div>
-                    <span class="bracket-tax">${usd(b.tax)}</span>
-                  </div>
-                `
-              )
-              .join('')}
-          </div>
-
-          <div class="ledger-rows" style="margin-top:16px;">
-            <div class="ledger-row">
-              <span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}${t.qualifiedDividends > 0 ? `<span class="ledger-sub">Incl. ${usd(t.qualifiedDivTax)} qualified div. tax (${pct(t.qualDivTopRate, 0)})</span>` : ''}</span>
-              <span class="ledger-val">−${usd(t.federalTax)}</span>
-            </div>
-            ${
-              t.niitTax > 0
-                ? `<div class="ledger-row">
-                     <span class="ledger-label">NIIT (3.8% &gt; $250k MAGI)</span>
-                     <span class="ledger-val">−${usd(t.niitTax)}</span>
-                   </div>`
-                : ''
-            }
-            <div class="ledger-row">
-              <span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span>
-              <span class="ledger-val">−${usd(t.socialSecurity)}</span>
-            </div>
-            <div class="ledger-row">
-              <span class="ledger-label">Medicare + Add’l Medicare</span>
-              <span class="ledger-val">−${usd(t.totalMedicare)}</span>
-            </div>
-            <div class="ledger-row total">
-              <span class="ledger-label">Projected Net Take-Home${t.dividendsReinvested && t.totalDividends > 0 ? `<span class="ledger-sub">After ${usd(t.dividendTaxBill)} reinvested div. tax bill</span>` : ''}</span>
-              <span class="ledger-val net">${usd(t.netTakeHome)}</span>
-            </div>
-          </div>
+          ${renderTaxesTabSummaryInner(t)}
         </section>
       </div>
     </div>
@@ -2390,7 +2450,8 @@ function bindEvents(logged, goalSnap) {
       scheduleSaveSettings();
       // Update sticky bracket summary in place without losing focus
       const updatedStats = computeLoggedStats();
-      const t = updatedStats.taxAll;
+      const updatedGoal = state.taxViewSource === 'plan' ? computeGoalSnapshot(updatedStats) : null;
+      const t = updatedGoal ? updatedGoal.taxPlan : updatedStats.taxAll;
       const ctcHint = document.getElementById('ctc-live-hint');
       if (ctcHint) {
         ctcHint.textContent =
@@ -2407,31 +2468,8 @@ function bindEvents(logged, goalSnap) {
       }
       const box = document.getElementById('taxes-tab-summary');
       if (box) {
-        const rowsHtml = `
-          <h2 class="card-title" style="margin-bottom:4px;">${state.taxYear} Federal Bracket Breakdown</h2>
-          <p class="card-desc" style="margin-bottom:10px;">Logged shifts taxable income: <strong>${usd(t.taxableIncome)}</strong></p>
-          <div class="bracket-list">
-            ${t.brackets
-              .map(
-                (b) => `
-                  <div class="bracket-row" title="${usd(b.taxableAmount)} taxed at ${pct(b.rate, 0)}">
-                    <span class="bracket-rate">${pct(b.rate, 0)}</span>
-                    <div class="bracket-track"><div class="bracket-fill" style="width:${b.fillPct.toFixed(1)}%"></div></div>
-                    <span class="bracket-tax">${usd(b.tax)}</span>
-                  </div>
-                `
-              )
-              .join('')}
-          </div>
-          <div class="ledger-rows" style="margin-top:16px;">
-            <div class="ledger-row"><span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}${t.qualifiedDividends > 0 ? `<span class="ledger-sub">Incl. ${usd(t.qualifiedDivTax)} qualified div. tax (${pct(t.qualDivTopRate, 0)})</span>` : ''}</span><span class="ledger-val">−${usd(t.federalTax)}</span></div>
-            ${t.niitTax > 0 ? `<div class="ledger-row"><span class="ledger-label">NIIT (3.8% &gt; $250k MAGI)</span><span class="ledger-val">−${usd(t.niitTax)}</span></div>` : ''}
-            <div class="ledger-row"><span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span><span class="ledger-val">−${usd(t.socialSecurity)}</span></div>
-            <div class="ledger-row"><span class="ledger-label">Medicare + Add’l Medicare</span><span class="ledger-val">−${usd(t.totalMedicare)}</span></div>
-            <div class="ledger-row total"><span class="ledger-label">Projected Net Take-Home${t.dividendsReinvested && t.totalDividends > 0 ? `<span class="ledger-sub">After ${usd(t.dividendTaxBill)} reinvested div. tax bill</span>` : ''}</span><span class="ledger-val net">${usd(t.netTakeHome)}</span></div>
-          </div>
-        `;
-        box.innerHTML = rowsHtml;
+        box.innerHTML = renderTaxesTabSummaryInner(t);
+        bindTaxSourceButtons();
       }
     });
   });

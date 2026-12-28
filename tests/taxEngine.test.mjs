@@ -215,6 +215,9 @@ console.log('Running NetPayLog tax engine & goal solver tests...\n');
   });
   // 2027 ordinary taxable = 130,000 - 33,200 = 96,800; 5,300 at 0%, 4,700 at 15% = $705
   approx(y27Cap.qualifiedDivTax, 4700 * 0.15, 0.01, '2027 qual div straddling $102,100 cap');
+  approx(y27Cap.qualDivSlices.zeroSlice, 5300, 0.01, '2027 qual div 0% slice');
+  approx(y27Cap.qualDivSlices.fifteenSlice, 4700, 0.01, '2027 qual div 15% slice');
+  assert.equal(y27Cap.qualDivBracketsMfj.zeroUpTo, 102100);
   approx(y27Cap.niitTax, 0, 0.01, '2027 $0 NIIT below $250k');
 
   // 2026 20% qualified dividend bracket check (above $613,700)
