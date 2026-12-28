@@ -909,8 +909,8 @@ function renderGoalCard(logged, goalSnap) {
 }
 
 function renderTaxSummaryCard(t, extraHtml = '') {
-  const gross = t.householdGross || 1;
-  const pctSafe = (v) => (t.householdGross > 0 ? Math.max(0, (v / gross) * 100) : 0);
+  const cashDenom = t.cashGross || 1;
+  const pctSafe = (v) => (t.cashGross > 0 ? Math.max(0, (v / cashDenom) * 100) : 0);
 
   return `
     <section class="surface card-pad" id="tax-summary-card">
@@ -925,11 +925,11 @@ function renderTaxSummaryCard(t, extraHtml = '') {
         </div>
       </div>
 
-      <div class="waterfall-bar" title="Where every gross dollar goes">
+      <div class="waterfall-bar" title="Where every cash gross dollar goes">
         <div class="wf-seg" style="width:${pctSafe(t.netTakeHome).toFixed(2)}%;background:var(--accent)" title="Net Take-Home"></div>
         <div class="wf-seg" style="width:${pctSafe(t.primaryPreTaxTotal + t.spousePreTax).toFixed(2)}%;background:var(--tax-pretax)" title="Pre-Tax Deductions"></div>
         <div class="wf-seg" style="width:${pctSafe(t.postTaxTotal).toFixed(2)}%;background:var(--tax-posttax)" title="Post-Tax Deductions"></div>
-        <div class="wf-seg" style="width:${pctSafe(t.federalTax).toFixed(2)}%;background:var(--tax-fed)" title="Federal Income Tax"></div>
+        <div class="wf-seg" style="width:${pctSafe(t.federalTax + (t.niitTax || 0)).toFixed(2)}%;background:var(--tax-fed)" title="Federal Income Tax + NIIT"></div>
         <div class="wf-seg" style="width:${pctSafe(t.totalFica).toFixed(2)}%;background:var(--tax-fica)" title="FICA (SS + Medicare)"></div>
       </div>
 
@@ -943,6 +943,16 @@ function renderTaxSummaryCard(t, extraHtml = '') {
             ? `<div class="ledger-row">
                  <span class="ledger-label">Spouse / Other Income</span>
                  <span class="ledger-val">${usd(t.spouseGross + t.otherIncome)}</span>
+               </div>`
+            : ''
+        }
+        ${
+          t.totalDividends > 0
+            ? `<div class="ledger-row">
+                 <span class="ledger-label">
+                   <span>Brokerage Dividends<span class="ledger-sub">${t.dividendsReinvested ? 'Reinvested (DRIP) — tax bill only' : 'Paid in cash'} · est. tax ${usd(t.dividendTaxBill)}</span></span>
+                 </span>
+                 <span class="ledger-val" style="${t.dividendsReinvested ? 'color:var(--ink-muted)' : ''}">${usd(t.totalDividends)}</span>
                </div>`
             : ''
         }
@@ -966,10 +976,21 @@ function renderTaxSummaryCard(t, extraHtml = '') {
         <div class="ledger-row">
           <span class="ledger-label">
             <span class="legend-dot" style="background:var(--tax-fed);margin:0;"></span>
-            <span>Federal Income Tax<span class="ledger-sub">Effective ${pct(t.effectiveFederalRate, 1)} · Marginal ${pct(t.marginalRate, 0)}${t.creditsApplied > 0 ? ` · −${usd(t.creditsApplied)} ${t.childTaxCredit > 0 && t.otherCredits === 0 ? `Child Tax Credit (${t.numKids})` : 'credits'}` : ''}</span></span>
+            <span>Federal Income Tax<span class="ledger-sub">Effective ${pct(t.effectiveFederalRate, 1)} · Marginal ${pct(t.marginalRate, 0)}${t.qualifiedDividends > 0 ? ` · ${usd(t.qualifiedDivTax)} qual. div.` : ''}${t.creditsApplied > 0 ? ` · −${usd(t.creditsApplied)} ${t.childTaxCredit > 0 && t.otherCredits === 0 ? `Child Tax Credit (${t.numKids})` : 'credits'}` : ''}</span></span>
           </span>
           <span class="ledger-val neg">−${usd(t.federalTax)}</span>
         </div>
+        ${
+          t.niitTax > 0
+            ? `<div class="ledger-row">
+                 <span class="ledger-label">
+                   <span class="legend-dot" style="background:var(--tax-fed);margin:0;opacity:.65;"></span>
+                   <span>NIIT (3.8%)<span class="ledger-sub">Net investment income &gt; $250k MAGI</span></span>
+                 </span>
+                 <span class="ledger-val neg">−${usd(t.niitTax)}</span>
+               </div>`
+            : ''
+        }
         <div class="ledger-row">
           <span class="ledger-label">
             <span class="legend-dot" style="background:var(--tax-fica);margin:0;"></span>
@@ -998,14 +1019,14 @@ function renderTaxSummaryCard(t, extraHtml = '') {
         <div class="ledger-row total">
           <span class="ledger-label">
             <span class="legend-dot" style="background:var(--accent);margin:0;"></span>
-            <span>Net Cash Take-Home<span class="ledger-sub">${usd(t.netMonthly)}/mo · ${usd(t.netBiweekly)} bi-weekly · Keep ${pct(t.effectiveTotalKeepRate, 1)}</span></span>
+            <span>Net Cash Take-Home<span class="ledger-sub">${usd(t.netMonthly)}/mo · ${usd(t.netBiweekly)} bi-weekly · Keep ${pct(t.effectiveTotalKeepRate, 1)}${t.dividendsReinvested && t.totalDividends > 0 ? ` · after ${usd(t.dividendTaxBill)} div. tax` : ''}</span></span>
           </span>
           <span class="ledger-val net">${usd(t.netTakeHome)}</span>
         </div>
         ${
-          t.retirementSavingsTotal > 0
+          t.retirementSavingsTotal > 0 || (t.dividendsReinvested && t.totalDividends > 0)
             ? `<div class="ledger-row" style="border-bottom:none;padding-top:4px;font-size:12.5px;">
-                 <span class="ledger-label">Cash + Retirement Kept (401k/HSA/Roth)</span>
+                 <span class="ledger-label">Cash + Kept Investments${t.dividendsReinvested && t.totalDividends > 0 ? ' (incl. DRIP)' : ' (401k/HSA/Roth)'}</span>
                  <span class="ledger-val" style="color:var(--accent-text)">${usd(t.totalKeepIncludingSavings)}</span>
                </div>`
             : ''
@@ -1398,7 +1419,7 @@ function renderTaxesTab(logged) {
             </div>
 
             <div class="field">
-              <label for="tax-other-inc" title="Taxed at ordinary federal brackets with NO FICA/SE tax. Use for HYSA/CD/T-bill interest, non-qualified dividends, or short-term capital gains. Do not enter W-2 wages, 1099-NEC (self-employment tax not modeled), or qualified dividends/long-term gains (lower tax rates).">Other Ordinary Income <span class="field-hint">Interest / non-qual. div.</span></label>
+              <label for="tax-other-inc" title="Taxed at ordinary federal brackets with NO FICA/SE tax. Use for HYSA/CD/T-bill interest or short-term capital gains. Enter dividends in the Brokerage Dividends (1099-DIV) section below. Do not enter W-2 wages or 1099-NEC (self-employment tax not modeled).">Other Ordinary Income <span class="field-hint">Interest / STCG</span></label>
               <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-other-inc" class="input" min="0" step="500" data-tax-field="otherHouseholdIncome" value="${tax.otherHouseholdIncome}" /></div>
             </div>
 
@@ -1432,6 +1453,31 @@ function renderTaxesTab(logged) {
               <label class="check-row">
                 <input type="checkbox" id="chk-same-ein" ${tax.oviedoOsceolaSameEin ? 'checked' : ''} />
                 <span>Oviedo &amp; Osceola FSER share the same W-2 employer EIN (no double Social Security withholding between them)</span>
+              </label>
+            </div>
+
+            <div class="form-divider" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <div>
+                <h3 class="card-title" style="font-size:15px;">Brokerage Dividends (1099-DIV)</h3>
+                <p class="field-hint" style="margin-top:2px;">Taxes dividend income accurately — including the 3.8% NIIT above $250k MAGI.</p>
+              </div>
+              <span id="div-tax-hint" class="field-hint" style="font-size:12.5px;color:var(--accent-text);">${t.totalDividends > 0 ? `Est. tax bill: <strong>${usd(t.dividendTaxBill)}</strong>${t.niitOnDividends > 0 ? ` (incl. ${usd(t.niitOnDividends)} NIIT)` : ''}` : '0%/15%/20% + 3.8% NIIT > $250k'}</span>
+            </div>
+
+            <div class="field">
+              <label for="tax-qual-div">Qualified Dividends <span class="field-hint">0% / 15% / 20%</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-qual-div" class="input" min="0" step="100" data-tax-field="qualifiedDividends" value="${tax.qualifiedDividends || 0}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-nonqual-div">Non-Qualified / Ordinary Div. <span class="field-hint">Ordinary brackets</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-nonqual-div" class="input" min="0" step="100" data-tax-field="nonQualifiedDividends" value="${tax.nonQualifiedDividends || 0}" /></div>
+            </div>
+
+            <div class="field full">
+              <label class="check-row">
+                <input type="checkbox" id="chk-div-reinvest" ${tax.dividendsReinvested !== false ? 'checked' : ''} />
+                <span>Dividends are <strong>reinvested (DRIP)</strong> — do not add them to cash take-home, only subtract their tax bill so my goal covers the IRS bill</span>
               </label>
             </div>
           </div>
@@ -1525,9 +1571,17 @@ function renderTaxesTab(logged) {
 
           <div class="ledger-rows" style="margin-top:16px;">
             <div class="ledger-row">
-              <span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}</span>
+              <span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}${t.qualifiedDividends > 0 ? `<span class="ledger-sub">Incl. ${usd(t.qualifiedDivTax)} qualified div. tax (${pct(t.qualDivTopRate, 0)})</span>` : ''}</span>
               <span class="ledger-val">−${usd(t.federalTax)}</span>
             </div>
+            ${
+              t.niitTax > 0
+                ? `<div class="ledger-row">
+                     <span class="ledger-label">NIIT (3.8% &gt; $250k MAGI)</span>
+                     <span class="ledger-val">−${usd(t.niitTax)}</span>
+                   </div>`
+                : ''
+            }
             <div class="ledger-row">
               <span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span>
               <span class="ledger-val">−${usd(t.socialSecurity)}</span>
@@ -1537,7 +1591,7 @@ function renderTaxesTab(logged) {
               <span class="ledger-val">−${usd(t.totalMedicare)}</span>
             </div>
             <div class="ledger-row total">
-              <span class="ledger-label">Projected Net Take-Home</span>
+              <span class="ledger-label">Projected Net Take-Home${t.dividendsReinvested && t.totalDividends > 0 ? `<span class="ledger-sub">After ${usd(t.dividendTaxBill)} reinvested div. tax bill</span>` : ''}</span>
               <span class="ledger-val net">${usd(t.netTakeHome)}</span>
             </div>
           </div>
@@ -2344,6 +2398,13 @@ function bindEvents(logged, goalSnap) {
             ? `${usd(t.childTaxCredit)} credit${t.ctcPhaseoutReduction > 0 ? ` (−${usd(t.ctcPhaseoutReduction)} phase-out)` : ''}`
             : `${usd(t.ctcPerChild)}/child`;
       }
+      const divHint = document.getElementById('div-tax-hint');
+      if (divHint) {
+        divHint.innerHTML =
+          t.totalDividends > 0
+            ? `Est. tax bill: <strong>${usd(t.dividendTaxBill)}</strong>${t.niitOnDividends > 0 ? ` (incl. ${usd(t.niitOnDividends)} NIIT)` : ''}`
+            : '0%/15%/20% + 3.8% NIIT > $250k';
+      }
       const box = document.getElementById('taxes-tab-summary');
       if (box) {
         const rowsHtml = `
@@ -2363,15 +2424,22 @@ function bindEvents(logged, goalSnap) {
               .join('')}
           </div>
           <div class="ledger-rows" style="margin-top:16px;">
-            <div class="ledger-row"><span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}</span><span class="ledger-val">−${usd(t.federalTax)}</span></div>
+            <div class="ledger-row"><span class="ledger-label">Federal Income Tax${t.creditsApplied > 0 ? `<span class="ledger-sub">${t.childTaxCredit > 0 ? `${usd(t.childTaxCredit)} Child Tax Credit` : ''}${t.childTaxCredit > 0 && t.otherCredits > 0 ? ' + ' : ''}${t.otherCredits > 0 ? `${usd(t.otherCredits)} other credits` : ''} applied</span>` : ''}${t.qualifiedDividends > 0 ? `<span class="ledger-sub">Incl. ${usd(t.qualifiedDivTax)} qualified div. tax (${pct(t.qualDivTopRate, 0)})</span>` : ''}</span><span class="ledger-val">−${usd(t.federalTax)}</span></div>
+            ${t.niitTax > 0 ? `<div class="ledger-row"><span class="ledger-label">NIIT (3.8% &gt; $250k MAGI)</span><span class="ledger-val">−${usd(t.niitTax)}</span></div>` : ''}
             <div class="ledger-row"><span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span><span class="ledger-val">−${usd(t.socialSecurity)}</span></div>
             <div class="ledger-row"><span class="ledger-label">Medicare + Add’l Medicare</span><span class="ledger-val">−${usd(t.totalMedicare)}</span></div>
-            <div class="ledger-row total"><span class="ledger-label">Projected Net Take-Home</span><span class="ledger-val net">${usd(t.netTakeHome)}</span></div>
+            <div class="ledger-row total"><span class="ledger-label">Projected Net Take-Home${t.dividendsReinvested && t.totalDividends > 0 ? `<span class="ledger-sub">After ${usd(t.dividendTaxBill)} reinvested div. tax bill</span>` : ''}</span><span class="ledger-val net">${usd(t.netTakeHome)}</span></div>
           </div>
         `;
         box.innerHTML = rowsHtml;
       }
     });
+  });
+
+  document.getElementById('chk-div-reinvest')?.addEventListener('change', (e) => {
+    state.settings.tax.dividendsReinvested = e.target.checked;
+    scheduleSaveSettings();
+    render();
   });
 
   document.getElementById('chk-std-ded')?.addEventListener('change', (e) => {

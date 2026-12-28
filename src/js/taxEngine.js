@@ -35,6 +35,9 @@ export const TAX_YEAR_DATA = {
     childTaxCreditPerChild: 2200,
     childTaxCreditRefundable: 1700,
     ctcPhaseoutStartMfj: 400000,
+    qualDivBracketsMfj: { zeroUpTo: 98900, fifteenUpTo: 613700 },
+    niitRate: 0.038,
+    niitThresholdMfj: 250000,
   },
   2027: {
     year: 2027,
@@ -62,6 +65,9 @@ export const TAX_YEAR_DATA = {
     childTaxCreditPerChild: 2300,
     childTaxCreditRefundable: 1800,
     ctcPhaseoutStartMfj: 400000,
+    qualDivBracketsMfj: { zeroUpTo: 102100, fifteenUpTo: 633600 },
+    niitRate: 0.038,
+    niitThresholdMfj: 250000,
   },
 };
 
@@ -138,12 +144,106 @@ export function computeFederalBrackets(taxableIncome, brackets) {
 }
 
 /**
+ * Computes tax on qualified dividends stacked on top of ordinary taxable income
+ * per the IRS Qualified Dividends and Capital Gain Tax Worksheet (0% / 15% / 20%).
+ */
+function computeStackedQualDivTax(ordinaryTaxable, qualTaxed, caps) {
+  const ord = clampNonNeg(ordinaryTaxable);
+  const q = clampNonNeg(qualTaxed);
+  if (q <= 0) return { tax: 0, zeroSlice: 0, fifteenSlice: 0, twentySlice: 0, topRate: 0 };
+
+  const top = ord + q;
+  const zeroSlice = Math.max(0, Math.min(top, caps.zeroUpTo) - Math.min(ord, caps.zeroUpTo));
+  const fifteenStart = Math.max(ord, caps.zeroUpTo);
+  const fifteenSlice = Math.max(0, Math.min(top, caps.fifteenUpTo) - Math.min(fifteenStart, caps.fifteenUpTo));
+  const twentyStart = Math.max(ord, caps.fifteenUpTo);
+  const twentySlice = Math.max(0, top - twentyStart);
+
+  const tax = fifteenSlice * 0.15 + twentySlice * 0.2;
+  const topRate = twentySlice > 0 ? 0.2 : fifteenSlice > 0 ? 0.15 : 0;
+  return { tax, zeroSlice, fifteenSlice, twentySlice, topRate };
+}
+
+/**
+ * Helper to compute Federal Income Tax + CTC + Qualified Dividend Tax + NIIT
+ * for a given set of taxable income inputs.
+ */
+function computeFederalAndNiit({
+  baseOrdinaryWages,
+  otherIncome,
+  qualifiedDividends,
+  nonQualifiedDividends,
+  standardOrItemized,
+  numKids,
+  otherCredits,
+  cfg,
+}) {
+  const totalDividends = qualifiedDividends + nonQualifiedDividends;
+  const agi = baseOrdinaryWages + otherIncome + totalDividends;
+  const taxableIncome = Math.max(0, agi - standardOrItemized);
+
+  // Per IRS worksheet, qualified dividends sit on top of ordinary taxable income
+  const ordinaryTaxable = Math.max(0, taxableIncome - qualifiedDividends);
+  const qualTaxedAmount = taxableIncome - ordinaryTaxable;
+
+  const fedResult = computeFederalBrackets(ordinaryTaxable, cfg.bracketsMfj);
+  const qualResult = computeStackedQualDivTax(
+    ordinaryTaxable,
+    qualTaxedAmount,
+    cfg.qualDivBracketsMfj || { zeroUpTo: 98900, fifteenUpTo: 613700 }
+  );
+
+  const ctcPerChild = cfg.childTaxCreditPerChild || 2200;
+  const ctcPhaseoutStart = cfg.ctcPhaseoutStartMfj || 400000;
+  const ctcBase = numKids * ctcPerChild;
+  const ctcPhaseoutReduction =
+    numKids > 0 && agi > ctcPhaseoutStart
+      ? Math.ceil((agi - ctcPhaseoutStart) / 1000) * 50
+      : 0;
+  const childTaxCredit = Math.max(0, ctcBase - ctcPhaseoutReduction);
+
+  const federalTaxBeforeCredits = fedResult.totalTax + qualResult.tax;
+  const rawCredits = childTaxCredit + otherCredits;
+  const creditsApplied = Math.min(federalTaxBeforeCredits, rawCredits);
+  const federalTax = Math.max(0, federalTaxBeforeCredits - creditsApplied);
+
+  // Form 8960: 3.8% Net Investment Income Tax (threshold fixed at $250,000 MFJ)
+  const niitThreshold = cfg.niitThresholdMfj || 250000;
+  const niitRate = cfg.niitRate || 0.038;
+  const netInvestmentIncome = qualifiedDividends + nonQualifiedDividends + otherIncome;
+  const niitBase = Math.min(netInvestmentIncome, Math.max(0, agi - niitThreshold));
+  const niitTax = niitBase * niitRate;
+
+  return {
+    agi,
+    taxableIncome,
+    ordinaryTaxable,
+    qualTaxedAmount,
+    ordinaryIncomeTax: fedResult.totalTax,
+    marginalRate: fedResult.marginalRate,
+    brackets: fedResult.breakdown,
+    qualifiedDivTax: qualResult.tax,
+    qualDivTopRate: qualResult.topRate,
+    qualDivSlices: qualResult,
+    ctcPerChild,
+    ctcBase,
+    ctcPhaseoutReduction,
+    childTaxCredit,
+    federalTaxBeforeCredits,
+    creditsApplied,
+    federalTax,
+    niitBase,
+    niitTax,
+  };
+}
+
+/**
  * Calculates full W-2 Married Filing Jointly take-home pay and taxes.
  *
  * @param {object} params
  * @param {number} params.grossIncome - Primary earner gross W-2 shift earnings ($)
- * @param {number} params.taxYear - 2026 or 2027
- * @param {object} params.taxSettings - Deduction/income settings object
+ * @param {number} params.taxYear - Calendar tax year (2020-2040)
+ * @param {object} params.taxSettings - Deduction/income/dividend settings object
  * @param {object} [params.grossByEmployer] - Optional map { employerKey: gross } for excess SS withholding notice
  * @returns {object} Detailed tax and net pay summary
  */
@@ -159,6 +259,10 @@ export function calculateTaxes({
   const spouseGross = clampNonNeg(taxSettings.spouseGrossW2);
   const spousePreTax = Math.min(spouseGross, clampNonNeg(taxSettings.spousePreTax));
   const otherIncome = clampNonNeg(taxSettings.otherHouseholdIncome);
+  const qualifiedDividends = clampNonNeg(taxSettings.qualifiedDividends);
+  const nonQualifiedDividends = clampNonNeg(taxSettings.nonQualifiedDividends);
+  const totalDividends = qualifiedDividends + nonQualifiedDividends;
+  const dividendsReinvested = taxSettings.dividendsReinvested !== false;
 
   // Primary earner pre-tax deductions
   const preTax401k = clampNonNeg(taxSettings.preTax401k);
@@ -180,40 +284,57 @@ export function calculateTaxes({
   const postTaxOther = clampNonNeg(taxSettings.postTaxOther);
   const postTaxTotal = postTaxRoth + postTaxOther;
 
-  const householdGross = primaryGross + spouseGross + otherIncome;
+  const householdGross = primaryGross + spouseGross + otherIncome + totalDividends;
+  const cashGross = dividendsReinvested
+    ? primaryGross + spouseGross + otherIncome
+    : householdGross;
+
   const primaryFederalWages = Math.max(0, primaryGross - primaryPreTaxTotal);
   const spouseFederalWages = Math.max(0, spouseGross - spousePreTax);
-
-  // AGI (assuming standard W-2 wages + optional other ordinary income)
-  const agi = primaryFederalWages + spouseFederalWages + otherIncome;
+  const baseOrdinaryWages = primaryFederalWages + spouseFederalWages;
 
   const useStandard = taxSettings.useStandardDeduction !== false;
   const standardOrItemized = useStandard
     ? cfg.standardDeductionMfj
     : Math.max(0, clampNonNeg(taxSettings.itemizedDeduction));
 
-  const taxableIncome = Math.max(0, agi - standardOrItemized);
-
-  // Federal Ordinary Income Tax (MFJ brackets)
-  const fedResult = computeFederalBrackets(taxableIncome, cfg.bracketsMfj);
   const numKids = Math.min(20, Math.floor(clampNonNeg(taxSettings.numKids)));
-  const ctcPerChild = cfg.childTaxCreditPerChild || 2200;
-  const ctcPhaseoutStart = cfg.ctcPhaseoutStartMfj || 400000;
-  const ctcBase = numKids * ctcPerChild;
-  const ctcPhaseoutReduction =
-    numKids > 0 && agi > ctcPhaseoutStart
-      ? Math.ceil((agi - ctcPhaseoutStart) / 1000) * 50
-      : 0;
-  const childTaxCredit = Math.max(0, ctcBase - ctcPhaseoutReduction);
   const otherCredits = clampNonNeg(taxSettings.taxCredits);
-  const rawCredits = childTaxCredit + otherCredits;
-  const federalTaxBeforeCredits = fedResult.totalTax;
-  const creditsApplied = Math.min(federalTaxBeforeCredits, rawCredits);
-  const federalTax = Math.max(0, federalTaxBeforeCredits - creditsApplied);
 
-  // FICA Taxes (evaluated per individual for Social Security wage base!)
+  const fed = computeFederalAndNiit({
+    baseOrdinaryWages,
+    otherIncome,
+    qualifiedDividends,
+    nonQualifiedDividends,
+    standardOrItemized,
+    numKids,
+    otherCredits,
+    cfg,
+  });
+
+  // Compute exact incremental tax bill caused by dividends (for brokerage DRIP planning)
+  let dividendTaxBill = 0;
+  let nonQualifiedDivTax = 0;
+  let niitOnDividends = 0;
+  if (totalDividends > 0) {
+    const withoutDivs = computeFederalAndNiit({
+      baseOrdinaryWages,
+      otherIncome,
+      qualifiedDividends: 0,
+      nonQualifiedDividends: 0,
+      standardOrItemized,
+      numKids,
+      otherCredits,
+      cfg,
+    });
+    dividendTaxBill = Math.max(0, fed.federalTax + fed.niitTax - (withoutDivs.federalTax + withoutDivs.niitTax));
+    nonQualifiedDivTax = Math.max(0, fed.ordinaryIncomeTax - withoutDivs.ordinaryIncomeTax);
+    niitOnDividends = Math.max(0, fed.niitTax - withoutDivs.niitTax);
+  }
+
+  // FICA Taxes (evaluated per individual for Social Security wage base; dividends are exempt from FICA)
   const primaryFicaWages = Math.max(0, primaryGross - primarySection125Capped);
-  const spouseFicaWages = spouseGross; // Conservative unless user enters spouse Sec 125 separately
+  const spouseFicaWages = spouseGross;
 
   const primarySsWages = Math.min(primaryFicaWages, cfg.ssWageBase);
   const primarySocialSecurity = primarySsWages * cfg.ssRate;
@@ -227,7 +348,6 @@ export function calculateTaxes({
   let estimatedSsWithheldByEmployers = primarySocialSecurity;
   let excessSsCredit = 0;
   if (grossByEmployer && primaryGross > 0) {
-    // Allocate Section 125 proportionally (simplified approximation)
     const ficaRatio = primaryFicaWages / primaryGross;
     estimatedSsWithheldByEmployers = 0;
     for (const amt of Object.values(grossByEmployer)) {
@@ -247,28 +367,18 @@ export function calculateTaxes({
   const additionalMedicareTax = additionalMedicareWages * cfg.additionalMedicareRate;
   const totalMedicare = baseMedicareTax + additionalMedicareTax;
 
-  // Primary-only attribution (used when viewing "Your W-2 take-home" vs household)
   const totalFica = totalSocialSecurity + totalMedicare;
 
-  // Federal + FICA only (Florida has no state income tax)
-  const totalTaxes = federalTax + totalFica;
+  // Federal + NIIT + FICA only (Florida has no state income tax)
+  const totalTaxes = fed.federalTax + fed.niitTax + totalFica;
 
-  // Net cash take-home after ALL taxes AND pre-tax + post-tax payroll deductions
-  const netHouseholdTakeHome =
-    householdGross - totalTaxes - primaryPreTaxTotal - spousePreTax - postTaxTotal;
-
-  // When spouse income is 0 (default), primaryNetTakeHome === netHouseholdTakeHome.
-  // When spouse income > 0, primary-only net tracks your take-home slice cleanly alongside household.
-  const primaryOnlyShare =
-    householdGross > 0 ? primaryGross / householdGross : 1;
+  // Net cash take-home after ALL taxes (including reinvested dividend tax bill!) and payroll deductions
   const netTakeHome =
-    spouseGross === 0 && otherIncome === 0
-      ? netHouseholdTakeHome
-      : netHouseholdTakeHome; // Goal & MFJ return are joint cash take-home!
+    cashGross - totalTaxes - primaryPreTaxTotal - spousePreTax - postTaxTotal;
 
   const effectiveTaxRate = householdGross > 0 ? totalTaxes / householdGross : 0;
-  const effectiveFederalRate = householdGross > 0 ? federalTax / householdGross : 0;
-  const effectiveTotalKeepRate = householdGross > 0 ? netTakeHome / householdGross : 0;
+  const effectiveFederalRate = householdGross > 0 ? fed.federalTax / householdGross : 0;
+  const effectiveTotalKeepRate = cashGross > 0 ? netTakeHome / cashGross : 0;
 
   return {
     taxYear: cfg.year,
@@ -279,6 +389,11 @@ export function calculateTaxes({
     primaryGross,
     spouseGross,
     otherIncome,
+    qualifiedDividends,
+    nonQualifiedDividends,
+    totalDividends,
+    dividendsReinvested,
+    cashGross,
     householdGross,
     // Deductions
     primaryPreTaxTotal,
@@ -288,20 +403,29 @@ export function calculateTaxes({
     postTaxTotal,
     standardOrItemized,
     useStandardDeduction: useStandard,
-    agi,
-    taxableIncome,
+    agi: fed.agi,
+    taxableIncome: fed.taxableIncome,
+    ordinaryTaxable: fed.ordinaryTaxable,
     // Taxes
-    federalTaxBeforeCredits,
+    federalTaxBeforeCredits: fed.federalTaxBeforeCredits,
+    ordinaryIncomeTax: fed.ordinaryIncomeTax,
+    qualifiedDivTax: fed.qualifiedDivTax,
+    qualDivTopRate: fed.qualDivTopRate,
+    nonQualifiedDivTax,
+    niitBase: fed.niitBase,
+    niitTax: fed.niitTax,
+    niitOnDividends,
+    dividendTaxBill,
     numKids,
-    ctcPerChild,
-    ctcBase,
-    ctcPhaseoutReduction,
-    childTaxCredit,
+    ctcPerChild: fed.ctcPerChild,
+    ctcBase: fed.ctcBase,
+    ctcPhaseoutReduction: fed.ctcPhaseoutReduction,
+    childTaxCredit: fed.childTaxCredit,
     otherCredits,
-    creditsApplied,
-    federalTax,
-    marginalRate: fedResult.marginalRate,
-    brackets: fedResult.breakdown,
+    creditsApplied: fed.creditsApplied,
+    federalTax: fed.federalTax,
+    marginalRate: fed.marginalRate,
+    brackets: fed.brackets,
     socialSecurity: totalSocialSecurity,
     primarySocialSecurity,
     spouseSocialSecurity,
@@ -321,8 +445,9 @@ export function calculateTaxes({
     effectiveTaxRate,
     effectiveFederalRate,
     effectiveTotalKeepRate,
-    // Keep track of pre-tax invested (401k + HSA + Roth) as wealth kept!
+    // Wealth kept includes retirement contributions + reinvested dividends
     retirementSavingsTotal: preTax401k + preTaxHsa + preTaxOther + postTaxRoth,
-    totalKeepIncludingSavings: netTakeHome + preTax401k + preTaxHsa + preTaxOther + postTaxRoth,
+    totalKeepIncludingSavings:
+      netTakeHome + preTax401k + preTaxHsa + preTaxOther + postTaxRoth + (dividendsReinvested ? totalDividends : 0),
   };
 }

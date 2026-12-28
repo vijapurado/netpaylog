@@ -43,7 +43,10 @@ export const DEFAULT_TAX_SETTINGS = {
   filingStatus: 'mfj', // Married Filing Jointly
   spouseGrossW2: 0,
   spousePreTax: 0,
-  otherHouseholdIncome: 0, // Interest, non-qualified dividends, short-term gains (no FICA/SE tax)
+  otherHouseholdIncome: 0, // Interest, short-term capital gains (no FICA/SE tax)
+  qualifiedDividends: 0, // Qualified brokerage dividends (0%/15%/20% LTCG brackets)
+  nonQualifiedDividends: 0, // Non-qualified / ordinary dividends (ordinary brackets)
+  dividendsReinvested: true, // DRIP: counts for tax bill, NOT added to cash take-home
   useStandardDeduction: true,
   itemizedDeduction: 0,
   preTax401k: 0,

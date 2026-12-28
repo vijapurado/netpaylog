@@ -133,8 +133,6 @@ console.log('Running NetPayLog tax engine & goal solver tests...\n');
   }
 }
 
-console.log('\nAll tests passed!');
-
 // 6. Dynamic future tax year (2028 falls back to 2027 IRS brackets with isEstimated=true)
 {
   const y2028 = calculateTaxes({ grossIncome: 280000, taxYear: 2028 });
@@ -162,3 +160,93 @@ console.log('\nAll tests passed!');
   approx(phase26.childTaxCredit, 1900, 0.01, '2026 CTC after phase-out at $450k');
   console.log('✓ 2026 ($2,200) & 2027 ($2,300) Child Tax Credit + $400k phase-out verified');
 }
+
+// 8. Brokerage Dividends (1099-DIV): qualified 0%/15%/20% stacking, non-qualified ordinary, 3.8% NIIT, DRIP toggle
+{
+  // 2026: $280k W-2 + $10k qualified dividends (AGI $290k > $250k NIIT threshold)
+  const base = calculateTaxes({ grossIncome: 280000, taxYear: 2026 });
+  const qualDrip = calculateTaxes({
+    grossIncome: 280000,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 10000, dividendsReinvested: true },
+  });
+  approx(qualDrip.qualifiedDivTax, 1500, 0.01, '2026 qual div 15% tax');
+  approx(qualDrip.niitOnDividends, 380, 0.01, '2026 qual div 3.8% NIIT');
+  approx(qualDrip.dividendTaxBill, 1880, 0.01, '2026 total qual div tax bill');
+  approx(base.totalFica, qualDrip.totalFica, 0.01, 'Dividends exempt from FICA');
+  approx(base.netTakeHome - qualDrip.netTakeHome, 1880, 0.01, 'DRIP subtracts only tax bill from cash net');
+  approx(qualDrip.totalKeepIncludingSavings - base.totalKeepIncludingSavings, 8120, 0.01, 'DRIP principal kept in wealth');
+
+  // Same dividends paid in cash (not reinvested)
+  const qualCash = calculateTaxes({
+    grossIncome: 280000,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 10000, dividendsReinvested: false },
+  });
+  approx(qualCash.netTakeHome - base.netTakeHome, 8120, 0.01, 'Cash divs add $10k - $1,880 to netTakeHome');
+
+  // 0% qualified dividend bracket & $0 NIIT below $250k MAGI (2026 cap $98,900)
+  const lowIncome = calculateTaxes({
+    grossIncome: 110000,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 10000, dividendsReinvested: true },
+  });
+  // Ordinary taxable = 110,000 - 32,200 = 77,800; + 10,000 = 87,800 <= 98,900 -> 0% LTCG rate, $0 NIIT
+  approx(lowIncome.qualifiedDivTax, 0, 0.01, '0% qual div bracket below $98,900');
+  approx(lowIncome.niitTax, 0, 0.01, '$0 NIIT below $250k MAGI');
+  approx(lowIncome.dividendTaxBill, 0, 0.01, '$0 total tax bill at 0% + no NIIT');
+
+  // Non-qualified dividends taxed at marginal ordinary bracket (24%) + 3.8% NIIT
+  const nonQual = calculateTaxes({
+    grossIncome: 280000,
+    taxYear: 2026,
+    taxSettings: { nonQualifiedDividends: 10000, dividendsReinvested: true },
+  });
+  approx(nonQual.nonQualifiedDivTax, 2400, 0.01, '2026 non-qual div at 24% ordinary');
+  approx(nonQual.niitOnDividends, 380, 0.01, '2026 non-qual div 3.8% NIIT');
+  approx(nonQual.dividendTaxBill, 2780, 0.01, '2026 non-qual div total bill');
+  approx(base.netTakeHome - nonQual.netTakeHome, 2780, 0.01, 'DRIP non-qual subtracts exact $2,780 bill');
+
+  // 2027 qualified dividend 0% cap check ($102,100)
+  const y27Cap = calculateTaxes({
+    grossIncome: 130000,
+    taxYear: 2027,
+    taxSettings: { qualifiedDividends: 10000, dividendsReinvested: true },
+  });
+  // 2027 ordinary taxable = 130,000 - 33,200 = 96,800; 5,300 at 0%, 4,700 at 15% = $705
+  approx(y27Cap.qualifiedDivTax, 4700 * 0.15, 0.01, '2027 qual div straddling $102,100 cap');
+  approx(y27Cap.niitTax, 0, 0.01, '2027 $0 NIIT below $250k');
+
+  // 2026 20% qualified dividend bracket check (above $613,700)
+  const highInc = calculateTaxes({
+    grossIncome: 645900,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 10000, dividendsReinvested: true },
+  });
+  // Ordinary taxable = 645,900 - 32,200 = 613,700 -> full $10k at 20% = $2,000 + $380 NIIT
+  approx(highInc.qualifiedDivTax, 2000, 0.01, '2026 qual div 20% bracket above $613,700');
+  approx(highInc.niitOnDividends, 380, 0.01, '2026 high income 3.8% NIIT');
+
+  // Goal solver increases required shifts to cover reinvested dividend tax bill
+  const goalNoDiv = solveBalancerShifts({
+    targetNet: 200000,
+    counts: { oviedo: 20, osceola: 0, va: 20 },
+    balancerId: 'osceola',
+    facilities: DEFAULT_FACILITIES,
+    taxYear: 2026,
+    taxSettings: {},
+  });
+  const goalWithDrip = solveBalancerShifts({
+    targetNet: 200000,
+    counts: { oviedo: 20, osceola: 0, va: 20 },
+    balancerId: 'osceola',
+    facilities: DEFAULT_FACILITIES,
+    taxYear: 2026,
+    taxSettings: { qualifiedDividends: 20000, nonQualifiedDividends: 10000, dividendsReinvested: true },
+  });
+  assert.ok(goalWithDrip.exact > goalNoDiv.exact, 'Reinvested dividends must raise exact balancer shifts needed');
+  assert.ok(goalWithDrip.netAtCeil >= 200000, 'Goal plan with DRIP must still meet $200k cash net');
+  console.log('✓ Brokerage dividends (0%/15%/20% stacking, non-qual ordinary, 3.8% NIIT, DRIP mode & goal solver) verified');
+}
+
+console.log('\nAll tests passed!');
