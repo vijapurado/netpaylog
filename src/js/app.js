@@ -37,7 +37,10 @@ const state = {
   calMonth: new Date().getMonth(), // 0..11
   menuOpen: false,
   modal: null, // { type: 'shift'|'batch'|'calendar-sync', data }
-  calendarConfig: { feeds: [], rules: [], lastSyncedAt: null },
+  calendarConfig: { feeds: [], googleCalendars: [], rules: [], lastSyncedAt: null, googleConnected: false },
+  googleCalList: null,
+  googleCalError: '',
+  googleCalLoading: false,
   syncBusy: false,
   syncReport: null,
   theme: localStorage.getItem('netpaylog_theme') || 'light',
@@ -329,14 +332,41 @@ async function init() {
   state.ready = true;
   render();
 
-  // Load calendar config (and quietly auto-sync if the user has enabled feeds)
+  // Load calendar config (and quietly auto-sync if the user has enabled Google Calendars or feeds)
+  const params = new URLSearchParams(window.location.search);
+  const justConnected = params.get('calendar_connected') === '1';
+  const calErr = params.get('calendar_error');
+  if (justConnected || calErr) {
+    window.history.replaceState({}, '', window.location.pathname);
+  }
+  if (calErr === 'scope_denied') {
+    toast('Google Calendar permission was not granted.');
+  }
+
   client
     .getCalendarConfig()
     .then(async (cfg) => {
-      state.calendarConfig = cfg || { feeds: [], rules: [], lastSyncedAt: null };
+      state.calendarConfig = {
+        feeds: [],
+        googleCalendars: [],
+        rules: [],
+        lastSyncedAt: null,
+        googleConnected: false,
+        ...(cfg || {}),
+      };
+
+      if (justConnected) {
+        state.modal = { type: 'calendar-sync', data: {} };
+        toast('Google Calendar connected! Select your VA and HCA calendars below.');
+        await fetchGoogleCalList();
+        render();
+        return;
+      }
+
       const hasEnabled =
         client.mode === 'remote' &&
-        (state.calendarConfig.feeds || []).some((f) => f.enabled !== false);
+        ((state.calendarConfig.googleCalendars || []).some((c) => c.enabled !== false) ||
+          (state.calendarConfig.feeds || []).some((f) => f.enabled !== false));
       if (hasEnabled) {
         const report = await client.syncCalendars(state.taxYear);
         state.shifts = report.shifts;
@@ -349,6 +379,19 @@ async function init() {
       }
     })
     .catch(() => {});
+}
+
+async function fetchGoogleCalList() {
+  if (!state.calendarConfig.googleConnected) return;
+  state.googleCalLoading = true;
+  state.googleCalError = '';
+  try {
+    state.googleCalList = await client.listGoogleCalendars();
+  } catch (err) {
+    state.googleCalError = err?.message || 'Could not load Google Calendars';
+  } finally {
+    state.googleCalLoading = false;
+  }
 }
 
 /* ---------------- Rendering: Icons ---------------- */
@@ -1618,17 +1661,82 @@ function renderModal() {
             <div class="sync-section">
               <div class="sync-section-head">
                 <div>
-                  <h3 class="card-title" style="font-size:14.5px;">Calendar Feeds (.ics URL)</h3>
-                  <p class="card-desc">In Google Calendar: <strong>Settings → your calendar → Integrate calendar → Secret address in iCal format</strong>. Direct Qgenda <code>webcal://</code> or <code>https://</code> links work too.</p>
+                  <h3 class="card-title" style="font-size:14.5px;">Direct Google Calendar Sync (Recommended)</h3>
+                  <p class="card-desc">Reads your VA &amp; subscribed HCA/Qgenda calendars straight from Google Calendar — works even when no secret <code>.ics</code> link exists.</p>
+                </div>
+                ${
+                  cfg.googleConnected
+                    ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+                         <button type="button" class="btn btn-sm" id="btn-refresh-gcal-list">${ICONS.sync} Refresh List</button>
+                         <button type="button" class="btn btn-sm" id="btn-disconnect-gcal" style="color:var(--danger);">Disconnect</button>
+                       </div>`
+                    : client.mode === 'remote'
+                      ? `<a href="/auth/google?calendar=1" class="btn btn-primary btn-sm" style="text-decoration:none;">${ICONS.google} Connect Google Calendar</a>`
+                      : `<span class="pill-pending">Deploy to Cloudflare to connect</span>`
+                }
+              </div>
+
+              ${
+                cfg.googleConnected
+                  ? state.googleCalLoading
+                    ? `<div class="notice info" style="margin-bottom:0;font-size:12.5px;">Loading calendars from your Google account…</div>`
+                    : state.googleCalError
+                      ? `<div class="sync-report-line err" style="margin-bottom:0;">
+                           <span>${esc(state.googleCalError)}</span>
+                           <a href="/auth/google?calendar=1" class="btn btn-sm" style="text-decoration:none;flex-shrink:0;">Reconnect</a>
+                         </div>`
+                      : Array.isArray(state.googleCalList) && state.googleCalList.length > 0
+                        ? `<div style="display:flex;flex-direction:column;gap:8px;">
+                             ${state.googleCalList
+                               .map((gcal, idx) => {
+                                 const saved = (cfg.googleCalendars || []).find((c) => c.id === gcal.id);
+                                 const checked = Boolean(saved && saved.enabled !== false);
+                                 const defFac = saved?.defaultFacilityId || 'auto';
+                                 const hMode = saved?.hoursMode || 'facility';
+                                 return `
+                                   <div class="sync-feed-card" style="margin-bottom:0;padding:10px 12px;">
+                                     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                                       <label class="check-row" style="font-weight:600;color:var(--ink);font-size:13px;">
+                                         <input type="checkbox" data-gcal-check="${idx}" data-gcal-id="${esc(gcal.id)}" data-gcal-label="${esc(gcal.summary)}" ${checked ? 'checked' : ''} />
+                                         <span style="display:inline-flex;align-items:center;gap:6px;">
+                                           ${gcal.backgroundColor ? `<span class="fac-swatch" style="background:${esc(gcal.backgroundColor)};width:9px;height:9px;"></span>` : ''}
+                                           ${esc(gcal.summary)}${gcal.primary ? ' <span style="font-size:11px;color:var(--ink-muted);font-weight:500;">(Primary)</span>' : ''}
+                                         </span>
+                                       </label>
+                                       <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                         <select class="select" style="padding:4px 8px;font-size:12px;" data-gcal-fac="${idx}" ${checked ? '' : 'disabled'}>
+                                           ${facOptionsHtml(defFac, true, false)}
+                                         </select>
+                                         <select class="select" style="padding:4px 8px;font-size:12px;" data-gcal-hours="${idx}" ${checked ? '' : 'disabled'}>
+                                           <option value="facility" ${hMode !== 'event' ? 'selected' : ''}>Facility hrs (12/12/10)</option>
+                                           <option value="event" ${hMode === 'event' ? 'selected' : ''}>Event duration</option>
+                                         </select>
+                                       </div>
+                                     </div>
+                                   </div>
+                                 `;
+                               })
+                               .join('')}
+                           </div>`
+                        : `<div class="notice info" style="margin-bottom:0;font-size:12.5px;">Connected to Google Calendar. Click <strong>Refresh List</strong> to choose your VA and HCA/Qgenda calendars.</div>`
+                  : `<div class="notice info" style="margin-bottom:0;font-size:12.5px;">
+                       <span>Uses read-only Google Calendar access so you can check your <strong>VA</strong> and <strong>HCA / Qgenda</strong> calendars directly — zero HTTP 401 errors.</span>
+                     </div>`
+              }
+            </div>
+
+            <div class="sync-section" style="padding-top:14px;border-top:1px solid var(--border);">
+              <div class="sync-section-head">
+                <div>
+                  <h3 class="card-title" style="font-size:14.5px;">Optional: Secret iCal Feeds (.ics URL)</h3>
+                  <p class="card-desc">Only needed for calendars that provide a <code>/private-.../basic.ics</code> link or direct Qgenda <code>webcal://</code> URL.</p>
                 </div>
                 <button type="button" class="btn btn-sm" id="btn-add-feed">${ICONS.plus} Add Feed</button>
               </div>
 
               ${
                 cfg.feeds.length === 0
-                  ? `<div class="notice info" style="margin-bottom:0;font-size:12.5px;">
-                       <span>Add one feed for your <strong>VA calendar</strong> (set Default Facility to <em>VA Fee Basis</em>) and one for your <strong>HCA / Qgenda calendar</strong> (leave on <em>Use matching rules</em> so you can map cryptic shift codes in one click!).</span>
-                     </div>`
+                  ? `<p class="card-desc" style="font-size:12.5px;">No separate .ics URL feeds added.</p>`
                   : cfg.feeds
                       .map(
                         (feed, idx) => `
@@ -2319,17 +2427,50 @@ function bindEvents(logged, goalSnap) {
   // Open Calendar Sync modal
   document.getElementById('btn-open-sync')?.addEventListener('click', async () => {
     try {
-      state.calendarConfig = await client.getCalendarConfig();
+      state.calendarConfig = {
+        feeds: [],
+        googleCalendars: [],
+        rules: [],
+        lastSyncedAt: null,
+        googleConnected: false,
+        ...(await client.getCalendarConfig()),
+      };
     } catch {}
     state.modal = { type: 'calendar-sync', data: {} };
     render();
+    if (state.calendarConfig.googleConnected && !state.googleCalList) {
+      await fetchGoogleCalList();
+      if (state.modal?.type === 'calendar-sync') render();
+    }
   });
 
   // Calendar Sync modal controls
   if (state.modal?.type === 'calendar-sync') {
     const cfg = state.calendarConfig;
+    if (!Array.isArray(cfg.googleCalendars)) cfg.googleCalendars = [];
 
     const readFormIntoConfig = () => {
+      // Read selected Google Calendars
+      const gcalChecks = document.querySelectorAll('[data-gcal-check]');
+      if (gcalChecks.length > 0) {
+        const selected = [];
+        gcalChecks.forEach((chk) => {
+          const idx = chk.dataset.gcalCheck;
+          if (!chk.checked) return;
+          const facEl = document.querySelector(`[data-gcal-fac="${idx}"]`);
+          const hrsEl = document.querySelector(`[data-gcal-hours="${idx}"]`);
+          selected.push({
+            id: chk.dataset.gcalId,
+            label: chk.dataset.gcalLabel,
+            enabled: true,
+            defaultFacilityId: facEl ? facEl.value : 'auto',
+            hoursMode: hrsEl ? hrsEl.value : 'facility',
+            useBuiltinHints: true,
+          });
+        });
+        cfg.googleCalendars = selected;
+      }
+
       document.querySelectorAll('[data-feed-label]').forEach((el) => {
         const i = Number(el.dataset.feedLabel);
         if (cfg.feeds[i]) cfg.feeds[i].label = el.value;
@@ -2359,6 +2500,36 @@ function bindEvents(logged, goalSnap) {
         if (cfg.rules[i]) cfg.rules[i].facilityId = el.value;
       });
     };
+
+    // Enable/disable dropdowns inline when checking a Google Calendar
+    document.querySelectorAll('[data-gcal-check]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const idx = chk.dataset.gcalCheck;
+        const facEl = document.querySelector(`[data-gcal-fac="${idx}"]`);
+        const hrsEl = document.querySelector(`[data-gcal-hours="${idx}"]`);
+        if (facEl) facEl.disabled = !chk.checked;
+        if (hrsEl) hrsEl.disabled = !chk.checked;
+        readFormIntoConfig();
+      });
+    });
+
+    document.getElementById('btn-refresh-gcal-list')?.addEventListener('click', async () => {
+      readFormIntoConfig();
+      await fetchGoogleCalList();
+      render();
+    });
+
+    document.getElementById('btn-disconnect-gcal')?.addEventListener('click', async () => {
+      try {
+        state.calendarConfig = await client.disconnectGoogleCalendar();
+        state.googleCalList = null;
+        state.googleCalError = '';
+        toast('Disconnected Google Calendar');
+        render();
+      } catch (err) {
+        toast(err.message || 'Could not disconnect');
+      }
+    });
 
     document.getElementById('btn-add-feed')?.addEventListener('click', () => {
       readFormIntoConfig();

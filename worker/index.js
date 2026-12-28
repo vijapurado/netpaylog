@@ -99,6 +99,12 @@ export default {
         if (pathname === '/api/calendar/import-ics' && request.method === 'POST') {
           return await handleImportIcs(request, env, session);
         }
+        if (pathname === '/api/calendar/google/calendars' && request.method === 'GET') {
+          return await handleListGoogleCalendars(env, session);
+        }
+        if (pathname === '/api/calendar/google/disconnect' && request.method === 'POST') {
+          return await handleDisconnectGoogleCalendar(env, session);
+        }
 
         return jsonResponse({ error: 'Not found' }, 404);
       }
@@ -270,19 +276,31 @@ async function handleGoogleLoginStart(request, env, url) {
   const codeVerifier = randomToken(32);
   const codeChallenge = await sha256Base64Url(codeVerifier);
   const redirectUri = `${url.origin}/auth/google/callback`;
+  const wantCalendar = url.searchParams.get('calendar') === '1';
 
   const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   authUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
   authUrl.searchParams.set('redirect_uri', redirectUri);
   authUrl.searchParams.set('response_type', 'code');
-  authUrl.searchParams.set('scope', 'openid email profile');
+  authUrl.searchParams.set(
+    'scope',
+    wantCalendar
+      ? 'openid email profile https://www.googleapis.com/auth/calendar.readonly'
+      : 'openid email profile'
+  );
   authUrl.searchParams.set('state', state);
   authUrl.searchParams.set('code_challenge', codeChallenge);
   authUrl.searchParams.set('code_challenge_method', 'S256');
-  authUrl.searchParams.set('prompt', 'select_account');
+  if (wantCalendar) {
+    authUrl.searchParams.set('access_type', 'offline');
+    authUrl.searchParams.set('include_granted_scopes', 'true');
+    authUrl.searchParams.set('prompt', 'consent select_account');
+  } else {
+    authUrl.searchParams.set('prompt', 'select_account');
+  }
 
   const secure = isHttps(url, request);
-  const payload = JSON.stringify({ state, codeVerifier });
+  const payload = JSON.stringify({ state, codeVerifier, wantCalendar });
   const headers = new Headers({
     Location: authUrl.toString(),
     'Cache-Control': 'no-store',
@@ -386,8 +404,28 @@ async function handleGoogleCallback(request, env, url) {
     .bind(idHash, email, String(claims.name || email), String(claims.picture || ''), expiresAt, nowSec)
     .run();
 
+  // If the user requested Google Calendar read-only access, store tokens privately server-side in D1
+  let redirectTarget = '/';
+  if (stored.wantCalendar && tokenData.access_token) {
+    const scopeStr = String(tokenData.scope || '');
+    const hasCalScope = scopeStr.includes('calendar');
+    if (hasCalScope) {
+      const cfg = await loadCalendarConfig(env, email);
+      cfg.googleAuth = {
+        accessToken: tokenData.access_token,
+        refreshToken: tokenData.refresh_token || cfg.googleAuth?.refreshToken || '',
+        expiresAt: nowSec + Number(tokenData.expires_in || 3500) - 60,
+        connectedAt: new Date().toISOString(),
+      };
+      await saveCalendarConfig(env, email, cfg);
+      redirectTarget = '/?calendar_connected=1';
+    } else {
+      redirectTarget = '/?calendar_error=scope_denied';
+    }
+  }
+
   const headers = new Headers({
-    Location: '/',
+    Location: redirectTarget,
     'Cache-Control': 'no-store',
   });
   headers.append('Set-Cookie', clearOauthCookie);
@@ -833,18 +871,31 @@ async function loadCalendarConfig(env, email) {
     .first();
 
   if (!row || !row.payload) {
-    return { feeds: [], rules: [], lastSyncedAt: null };
+    return { feeds: [], googleCalendars: [], rules: [], lastSyncedAt: null, googleAuth: null };
   }
   try {
     const parsed = JSON.parse(row.payload);
     return {
       feeds: Array.isArray(parsed.feeds) ? parsed.feeds : [],
+      googleCalendars: Array.isArray(parsed.googleCalendars) ? parsed.googleCalendars : [],
       rules: Array.isArray(parsed.rules) ? parsed.rules : [],
       lastSyncedAt: parsed.lastSyncedAt || null,
+      googleAuth: parsed.googleAuth || null,
     };
   } catch {
-    return { feeds: [], rules: [], lastSyncedAt: null };
+    return { feeds: [], googleCalendars: [], rules: [], lastSyncedAt: null, googleAuth: null };
   }
+}
+
+function sanitizeCalendarConfigForClient(cfg) {
+  return {
+    feeds: Array.isArray(cfg.feeds) ? cfg.feeds : [],
+    googleCalendars: Array.isArray(cfg.googleCalendars) ? cfg.googleCalendars : [],
+    rules: Array.isArray(cfg.rules) ? cfg.rules : [],
+    lastSyncedAt: cfg.lastSyncedAt || null,
+    googleConnected: Boolean(cfg.googleAuth?.refreshToken || cfg.googleAuth?.accessToken),
+    googleConnectedAt: cfg.googleAuth?.connectedAt || null,
+  };
 }
 
 async function saveCalendarConfig(env, email, config) {
@@ -856,6 +907,156 @@ async function saveCalendarConfig(env, email, config) {
   )
     .bind(email, CALENDAR_CONFIG_YEAR, JSON.stringify(config), now)
     .run();
+}
+
+async function getGoogleAccessToken(env, email) {
+  const cfg = await loadCalendarConfig(env, email);
+  const auth = cfg.googleAuth;
+  if (!auth) {
+    throw new Error('Google Calendar is not connected yet. Click "Connect Google Calendar" first.');
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (auth.accessToken && auth.expiresAt && auth.expiresAt > nowSec + 30) {
+    return auth.accessToken;
+  }
+  if (!auth.refreshToken) {
+    throw new Error('Google Calendar access expired. Click "Reconnect Google Calendar".');
+  }
+
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: env.GOOGLE_CLIENT_ID,
+      client_secret: env.GOOGLE_CLIENT_SECRET,
+      refresh_token: auth.refreshToken,
+      grant_type: 'refresh_token',
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error('Could not refresh Google Calendar token. Click "Reconnect Google Calendar".');
+  }
+
+  const data = await res.json();
+  cfg.googleAuth = {
+    ...auth,
+    accessToken: data.access_token,
+    expiresAt: nowSec + Number(data.expires_in || 3500) - 60,
+  };
+  await saveCalendarConfig(env, email, cfg);
+  return data.access_token;
+}
+
+async function handleListGoogleCalendars(env, session) {
+  try {
+    const token = await getGoogleAccessToken(env, session.email);
+    const res = await fetch('https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader', {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      let hint = `Google Calendar API returned HTTP ${res.status}.`;
+      if (res.status === 403 && errText.toLowerCase().includes('disabled')) {
+        hint = 'Enable "Google Calendar API" in Google Cloud Console → APIs & Services → Library, then wait 30 seconds and refresh.';
+      }
+      return jsonResponse({ error: hint }, res.status === 401 ? 401 : 502);
+    }
+
+    const data = await res.json();
+    const calendars = (data.items || [])
+      .filter((c) => !c.deleted)
+      .map((c) => ({
+        id: c.id,
+        summary: c.summaryOverride || c.summary || c.id,
+        primary: Boolean(c.primary),
+        backgroundColor: c.backgroundColor || '',
+        accessRole: c.accessRole || '',
+      }))
+      .sort((a, b) => (a.primary === b.primary ? a.summary.localeCompare(b.summary) : a.primary ? -1 : 1));
+
+    return jsonResponse({ calendars });
+  } catch (err) {
+    return jsonResponse({ error: err?.message || 'Failed to list Google Calendars' }, 400);
+  }
+}
+
+async function handleDisconnectGoogleCalendar(env, session) {
+  const cfg = await loadCalendarConfig(env, session.email);
+  cfg.googleAuth = null;
+  await saveCalendarConfig(env, session.email, cfg);
+  return jsonResponse(sanitizeCalendarConfigForClient(cfg));
+}
+
+async function fetchGoogleCalendarEvents(token, calendarId, year) {
+  const timeMin = `${year}-01-01T00:00:00-05:00`;
+  const timeMax = `${year + 1}-01-02T00:00:00-05:00`;
+  const allEvents = [];
+  let pageToken = '';
+
+  for (let page = 0; page < 10; page++) {
+    const apiUrl = new URL(
+      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`
+    );
+    apiUrl.searchParams.set('singleEvents', 'true');
+    apiUrl.searchParams.set('showDeleted', 'false');
+    apiUrl.searchParams.set('maxResults', '500');
+    apiUrl.searchParams.set('timeMin', timeMin);
+    apiUrl.searchParams.set('timeMax', timeMax);
+    if (pageToken) apiUrl.searchParams.set('pageToken', pageToken);
+
+    const res = await fetch(apiUrl.toString(), {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} reading Google Calendar`);
+    }
+
+    const data = await res.json();
+    for (const item of data.items || []) {
+      if (item.status === 'cancelled') continue;
+      let shiftDate = '';
+      let isAllDay = false;
+      let durationHours = null;
+
+      if (item.start?.date) {
+        shiftDate = item.start.date;
+        isAllDay = true;
+      } else if (item.start?.dateTime) {
+        const startDt = new Date(item.start.dateTime);
+        shiftDate = formatDateInTz(startDt, 'America/New_York');
+        if (item.end?.dateTime) {
+          const endDt = new Date(item.end.dateTime);
+          const diffHrs = (endDt.getTime() - startDt.getTime()) / 3600000;
+          if (diffHrs > 0 && diffHrs <= 36) {
+            durationHours = Math.round(diffHrs * 4) / 4;
+          }
+        }
+      }
+
+      if (!shiftDate || Number(shiftDate.slice(0, 4)) !== year) continue;
+
+      allEvents.push({
+        uid: item.id || `${shiftDate}-${item.summary || 'ev'}`,
+        summary: item.summary || '(Untitled Event)',
+        location: item.location || '',
+        description: item.description || '',
+        shiftDate,
+        year,
+        isAllDay,
+        durationHours,
+      });
+    }
+
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+
+  return allEvents;
 }
 
 async function loadUserFacilities(env, email, year) {
@@ -878,6 +1079,7 @@ async function loadUserFacilities(env, email, year) {
 function validateCalendarConfig(body) {
   if (!body || typeof body !== 'object') return { error: 'Invalid config body' };
   const rawFeeds = Array.isArray(body.feeds) ? body.feeds.slice(0, 12) : [];
+  const rawGoogleCals = Array.isArray(body.googleCalendars) ? body.googleCalendars.slice(0, 20) : [];
   const rawRules = Array.isArray(body.rules) ? body.rules.slice(0, 200) : [];
 
   const feeds = [];
@@ -892,6 +1094,20 @@ function validateCalendarConfig(body) {
       defaultFacilityId: String(f.defaultFacilityId || 'auto').trim().slice(0, 40),
       hoursMode: f.hoursMode === 'event' ? 'event' : 'facility',
       useBuiltinHints: f.useBuiltinHints !== false,
+    });
+  }
+
+  const googleCalendars = [];
+  for (const c of rawGoogleCals) {
+    const calId = String(c.id || '').trim().slice(0, 250);
+    if (!calId) continue;
+    googleCalendars.push({
+      id: calId,
+      label: String(c.label || calId).trim().slice(0, 100),
+      enabled: c.enabled !== false,
+      defaultFacilityId: String(c.defaultFacilityId || 'auto').trim().slice(0, 40),
+      hoursMode: c.hoursMode === 'event' ? 'event' : 'facility',
+      useBuiltinHints: c.useBuiltinHints !== false,
     });
   }
 
@@ -910,12 +1126,12 @@ function validateCalendarConfig(body) {
     });
   }
 
-  return { value: { feeds, rules } };
+  return { value: { feeds, googleCalendars, rules } };
 }
 
 async function handleGetCalendarConfig(env, session) {
   const cfg = await loadCalendarConfig(env, session.email);
-  return jsonResponse(cfg);
+  return jsonResponse(sanitizeCalendarConfigForClient(cfg));
 }
 
 async function handleSaveCalendarConfig(request, env, session) {
@@ -923,12 +1139,17 @@ async function handleSaveCalendarConfig(request, env, session) {
   const { error, value } = validateCalendarConfig(body);
   if (error) return jsonResponse({ error }, 400);
   const prev = await loadCalendarConfig(env, session.email);
-  const next = { ...value, lastSyncedAt: prev.lastSyncedAt || null };
+  // Preserve server-only googleAuth token object!
+  const next = {
+    ...value,
+    lastSyncedAt: prev.lastSyncedAt || null,
+    googleAuth: prev.googleAuth || null,
+  };
   await saveCalendarConfig(env, session.email, next);
-  return jsonResponse(next);
+  return jsonResponse(sanitizeCalendarConfigForClient(next));
 }
 
-async function applyParsedEventsToDb({
+async function applyNormalizedEventsToDb({
   env,
   session,
   year,
@@ -939,14 +1160,9 @@ async function applyParsedEventsToDb({
   useBuiltinHints,
   rules,
   facilities,
-  rawIcsText,
+  events,
   pruneMissing,
 }) {
-  if (!String(rawIcsText || '').includes('BEGIN:VCALENDAR')) {
-    throw new Error('Response is not a valid iCalendar (.ics) file');
-  }
-
-  const events = parseIcsEvents(rawIcsText).filter((ev) => ev.year === year);
   const todayEt = formatDateInTz(new Date(), 'America/New_York');
   const facMap = new Map(facilities.map((f) => [f.id, f]));
   const feedPrefix = `cal_${await shortHexHash(feedKey, 10)}_`;
@@ -1020,12 +1236,10 @@ async function applyParsedEventsToDb({
     matchedCount += 1;
   }
 
-  // Execute upserts in chunks of 80 for D1 batch limits
   for (let i = 0; i < stmts.length; i += 80) {
     await env.DB.batch(stmts.slice(i, i + 80));
   }
 
-  // Optionally prune removed/cancelled calendar shifts belonging strictly to this feed & year
   let prunedCount = 0;
   if (pruneMissing) {
     const existingRes = await env.DB.prepare(
@@ -1058,14 +1272,26 @@ async function applyParsedEventsToDb({
   };
 }
 
+async function applyParsedEventsToDb(opts) {
+  if (!String(opts.rawIcsText || '').includes('BEGIN:VCALENDAR')) {
+    throw new Error('Response is not a valid iCalendar (.ics) file');
+  }
+  const events = parseIcsEvents(opts.rawIcsText).filter((ev) => ev.year === opts.year);
+  return applyNormalizedEventsToDb({ ...opts, events });
+}
+
 async function handleCalendarSync(request, env, session) {
   const body = await request.json().catch(() => ({}));
   const year = body.year === 2027 ? 2027 : 2026;
   const cfg = await loadCalendarConfig(env, session.email);
-  const enabledFeeds = cfg.feeds.filter((f) => f.enabled !== false);
+  const enabledGoogle = (cfg.googleCalendars || []).filter((c) => c.enabled !== false);
+  const enabledFeeds = (cfg.feeds || []).filter((f) => f.enabled !== false);
 
-  if (enabledFeeds.length === 0) {
-    return jsonResponse({ error: 'No calendar feeds configured yet. Add an .ics URL first.' }, 400);
+  if (enabledGoogle.length === 0 && enabledFeeds.length === 0) {
+    return jsonResponse(
+      { error: 'Connect Google Calendar and check at least one calendar (or add an .ics URL) first.' },
+      400
+    );
   }
 
   const facilities = await loadUserFacilities(env, session.email, year);
@@ -1075,6 +1301,73 @@ async function handleCalendarSync(request, env, session) {
   let totalIgnored = 0;
   let totalPruned = 0;
 
+  const mergeReport = (label, id, report) => {
+    totalMatched += report.matchedCount;
+    totalIgnored += report.ignoredCount;
+    totalPruned += report.prunedCount;
+    for (const u of report.unmatched) {
+      const prev = unmatchedMerged.get(u.title);
+      if (prev) prev.count += u.count;
+      else unmatchedMerged.set(u.title, { ...u });
+    }
+    feedReports.push({
+      id,
+      label,
+      ok: true,
+      totalEvents: report.totalEventsInYear,
+      matched: report.matchedCount,
+      ignored: report.ignoredCount,
+      pruned: report.prunedCount,
+      unmatchedCount: report.unmatched.reduce((a, b) => a + b.count, 0),
+    });
+  };
+
+  // 1) Sync selected Google Calendar API calendars (works for VA + subscribed HCA/Qgenda!)
+  if (enabledGoogle.length > 0) {
+    let token = null;
+    try {
+      token = await getGoogleAccessToken(env, session.email);
+    } catch (err) {
+      feedReports.push({
+        id: 'google-auth',
+        label: 'Google Calendar API',
+        ok: false,
+        error: err?.message || 'Google Calendar auth failed',
+      });
+    }
+
+    if (token) {
+      for (const cal of enabledGoogle) {
+        try {
+          const events = await fetchGoogleCalendarEvents(token, cal.id, year);
+          const report = await applyNormalizedEventsToDb({
+            env,
+            session,
+            year,
+            feedKey: `gcal_${cal.id}`,
+            feedLabel: cal.label,
+            hoursMode: cal.hoursMode,
+            defaultFacilityId: cal.defaultFacilityId,
+            useBuiltinHints: cal.useBuiltinHints,
+            rules: cfg.rules,
+            facilities,
+            events,
+            pruneMissing: true,
+          });
+          mergeReport(cal.label, cal.id, report);
+        } catch (err) {
+          feedReports.push({
+            id: cal.id,
+            label: cal.label,
+            ok: false,
+            error: err?.message || 'Failed to sync Google Calendar',
+          });
+        }
+      }
+    }
+  }
+
+  // 2) Sync any configured .ics URL feeds
   for (const feed of enabledFeeds) {
     const check = sanitizeFeedUrl(feed.url);
     if (check.error) {
@@ -1084,7 +1377,7 @@ async function handleCalendarSync(request, env, session) {
 
     try {
       const res = await fetch(check.url, {
-        headers: { 'User-Agent': 'NetPayLog/1.0 CalendarSync' },
+        headers: { 'User-Agent': 'NetPayLog/1.0 CalendarSync', Accept: 'text/calendar, text/plain, */*' },
         signal: AbortSignal.timeout(10000),
       });
       if (!res.ok) {
@@ -1112,28 +1405,7 @@ async function handleCalendarSync(request, env, session) {
         rawIcsText: rawText,
         pruneMissing: true,
       });
-
-      totalMatched += report.matchedCount;
-      totalIgnored += report.ignoredCount;
-      totalPruned += report.prunedCount;
-
-      for (const u of report.unmatched) {
-        const key = u.title;
-        const prev = unmatchedMerged.get(key);
-        if (prev) prev.count += u.count;
-        else unmatchedMerged.set(key, { ...u });
-      }
-
-      feedReports.push({
-        id: feed.id,
-        label: feed.label,
-        ok: true,
-        totalEvents: report.totalEventsInYear,
-        matched: report.matchedCount,
-        ignored: report.ignoredCount,
-        pruned: report.prunedCount,
-        unmatchedCount: report.unmatched.reduce((a, b) => a + b.count, 0),
-      });
+      mergeReport(feed.label, feed.id, report);
     } catch (err) {
       feedReports.push({
         id: feed.id,
@@ -1216,4 +1488,5 @@ async function handleImportIcs(request, env, session) {
     return jsonResponse({ error: err?.message || 'Could not parse .ics file' }, 400);
   }
 }
+
 

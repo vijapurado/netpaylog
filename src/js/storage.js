@@ -374,4 +374,25 @@ export class DataClient {
     if (!res.ok) throw new Error(data.error || '.ics import failed');
     return data;
   }
+
+  async listGoogleCalendars() {
+    if (this.mode !== 'remote') {
+      throw new Error('Google Calendar API runs on your deployed Cloudflare Pages site.');
+    }
+    const res = await fetch('/api/calendar/google/calendars', { credentials: 'same-origin' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not load Google Calendars');
+    return data.calendars || [];
+  }
+
+  async disconnectGoogleCalendar() {
+    if (this.mode !== 'remote') return { feeds: [], googleCalendars: [], rules: [], googleConnected: false };
+    const res = await fetch('/api/calendar/google/disconnect', {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not disconnect Google Calendar');
+    return data;
+  }
 }
