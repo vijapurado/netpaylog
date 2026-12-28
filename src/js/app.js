@@ -23,6 +23,7 @@ const client = new DataClient();
 
 const DEFAULT_START_YEAR = Math.min(2040, Math.max(2020, new Date().getFullYear()));
 const HIDDEN_YEARS_KEY = 'netpaylog_hidden_years';
+const ACTIVE_YEAR_KEY = 'netpaylog_active_year';
 
 function readHiddenYears() {
   try {
@@ -33,16 +34,33 @@ function readHiddenYears() {
   }
 }
 
+function readInitialTaxYear(hiddenYears = []) {
+  const hidden = new Set(hiddenYears);
+  let savedYear = null;
+  try {
+    const raw = Number(localStorage.getItem(ACTIVE_YEAR_KEY));
+    if (Number.isInteger(raw) && raw >= 2020 && raw <= 2040) savedYear = raw;
+  } catch {}
+  const candidates = [savedYear, DEFAULT_START_YEAR, 2027, 2026].filter(Boolean);
+  for (const y of candidates) {
+    if (!hidden.has(y)) return y;
+  }
+  return savedYear || DEFAULT_START_YEAR;
+}
+
+const initialHiddenYears = readHiddenYears();
+const initialTaxYear = readInitialTaxYear(initialHiddenYears);
+
 const state = {
   ready: false,
   previewAuthScreen: false,
   activeTab: 'overview', // 'overview' | 'shifts' | 'calendar' | 'taxes'
   taxViewSource: 'logged', // 'logged' | 'plan'
-  taxYear: DEFAULT_START_YEAR,
+  taxYear: initialTaxYear,
   availableYears: [2026, 2027],
-  hiddenYears: readHiddenYears(),
+  hiddenYears: initialHiddenYears,
   shifts: [],
-  settings: createDefaultSettings(DEFAULT_START_YEAR),
+  settings: createDefaultSettings(initialTaxYear),
   filters: {
     facility: 'all',
     status: 'all',
@@ -352,8 +370,19 @@ function mergeYears(extraYears = []) {
     .sort((a, b) => a - b);
 }
 
+function saveActiveYear(year) {
+  try {
+    if (Number.isInteger(year) && year >= 2020 && year <= 2040) {
+      localStorage.setItem(ACTIVE_YEAR_KEY, String(year));
+    }
+  } catch {}
+}
+
 async function loadYear(year) {
   state.taxYear = year;
+  if (!state.hiddenYears.includes(year)) {
+    saveActiveYear(year);
+  }
   const data = await client.bootstrap(year);
   state.shifts = data.shifts;
   state.settings = data.settings;
@@ -371,6 +400,12 @@ async function init() {
     return;
   }
   await loadYear(state.taxYear);
+  if (state.hiddenYears.includes(state.taxYear)) {
+    const nextVisible = state.availableYears.find((y) => !state.hiddenYears.includes(y));
+    if (nextVisible) {
+      await loadYear(nextVisible);
+    }
+  }
   state.ready = true;
   render();
 
