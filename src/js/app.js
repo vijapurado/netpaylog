@@ -1,0 +1,2092 @@
+/**
+ * NetPayLog — Main Application Controller
+ *
+ * Modular Vanilla JS application with:
+ * - Zero-jank live coupled sliders for the $200k after-tax goal tracker
+ * - Exact 2026 & 2027 IRS Married Filing Jointly W-2 tax engine
+ * - Full shift logger (table + monthly calendar + quick batch add)
+ * - Automatic Cloudflare D1 sync with Gmail OAuth + seamless localStorage preview mode
+ */
+
+import { DataClient } from './storage.js';
+import { calculateTaxes, getTaxYearConfig } from './taxEngine.js';
+import {
+  solveBalancerShifts,
+  solveSoloFacilityShifts,
+  computeEmployerMap,
+  sumShiftGross,
+} from './goalSolver.js';
+import { buildSampleShifts, createDefaultSettings } from './constants.js';
+import { usd, usdExact, pct, num1, num0, formatShortDate, formatMonthYear, todayIso, esc } from './format.js';
+
+const client = new DataClient();
+
+const state = {
+  ready: false,
+  previewAuthScreen: false,
+  activeTab: 'overview', // 'overview' | 'shifts' | 'calendar' | 'taxes'
+  taxViewSource: 'logged', // 'logged' | 'plan'
+  taxYear: new Date().getFullYear() === 2027 ? 2027 : 2026,
+  shifts: [],
+  settings: createDefaultSettings(2026),
+  filters: {
+    facility: 'all',
+    status: 'all',
+    search: '',
+  },
+  calMonth: new Date().getMonth(), // 0..11
+  menuOpen: false,
+  modal: null, // { type: 'shift'|'batch'|'confirm-clear', data }
+  theme: localStorage.getItem('netpaylog_theme') || 'light',
+};
+
+let settingsSaveTimer = null;
+
+/* ---------------- Theme ---------------- */
+
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  try {
+    localStorage.setItem('netpaylog_theme', theme);
+  } catch {}
+}
+
+/* ---------------- Toast ---------------- */
+
+function toast(message) {
+  let stack = document.querySelector('.toast-stack');
+  if (!stack) {
+    stack = document.createElement('div');
+    stack.className = 'toast-stack';
+    document.body.appendChild(stack);
+  }
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.2s ease';
+    setTimeout(() => el.remove(), 220);
+  }, 2600);
+}
+
+/* ---------------- Aggregations ---------------- */
+
+function getFacility(id) {
+  return state.settings.facilities.find((f) => f.id === id) || state.settings.facilities[0];
+}
+
+function shiftGross(s) {
+  return (Number(s.hours) || 0) * (Number(s.hourlyRate) || 0) + (Number(s.differential) || 0);
+}
+
+function computeLoggedStats() {
+  const byFacility = {};
+  for (const f of state.settings.facilities) {
+    byFacility[f.id] = {
+      completedCount: 0,
+      completedHours: 0,
+      completedGross: 0,
+      scheduledCount: 0,
+      scheduledHours: 0,
+      scheduledGross: 0,
+      totalCount: 0,
+      totalHours: 0,
+      totalGross: 0,
+    };
+  }
+
+  let completedCount = 0;
+  let completedHours = 0;
+  let completedGross = 0;
+  let scheduledCount = 0;
+  let scheduledHours = 0;
+  let scheduledGross = 0;
+  const totalCounts = {};
+  const extraByFacility = {};
+
+  for (const s of state.shifts) {
+    const g = shiftGross(s);
+    const hrs = Number(s.hours) || 0;
+    const fId = byFacility[s.facilityId] ? s.facilityId : state.settings.facilities[0].id;
+    byFacility[fId].totalCount += 1;
+    byFacility[fId].totalHours += hrs;
+    byFacility[fId].totalGross += g;
+    totalCounts[fId] = (totalCounts[fId] || 0) + 1;
+    extraByFacility[fId] = (extraByFacility[fId] || 0) + (Number(s.differential) || 0);
+
+    if (s.status === 'completed') {
+      completedCount += 1;
+      completedHours += hrs;
+      completedGross += g;
+      byFacility[fId].completedCount += 1;
+      byFacility[fId].completedHours += hrs;
+      byFacility[fId].completedGross += g;
+    } else {
+      scheduledCount += 1;
+      scheduledHours += hrs;
+      scheduledGross += g;
+      byFacility[fId].scheduledCount += 1;
+      byFacility[fId].scheduledHours += hrs;
+      byFacility[fId].scheduledGross += g;
+    }
+  }
+
+  const totalGross = completedGross + scheduledGross;
+  const totalHours = completedHours + scheduledHours;
+  const totalCount = completedCount + scheduledCount;
+
+  // Employer gross map (accounts for real logged shifts including differentials)
+  const employerGrossAll = {};
+  const combineSameEin = Boolean(state.settings.tax.oviedoOsceolaSameEin);
+  for (const f of state.settings.facilities) {
+    const key =
+      combineSameEin && (f.id === 'oviedo' || f.id === 'osceola')
+        ? 'fser_shared'
+        : f.employerGroup || f.id;
+    employerGrossAll[key] = (employerGrossAll[key] || 0) + byFacility[f.id].totalGross;
+  }
+
+  const taxAll = calculateTaxes({
+    grossIncome: totalGross,
+    taxYear: state.taxYear,
+    taxSettings: state.settings.tax,
+    grossByEmployer: employerGrossAll,
+  });
+
+  const taxCompleted = calculateTaxes({
+    grossIncome: completedGross,
+    taxYear: state.taxYear,
+    taxSettings: state.settings.tax,
+  });
+
+  return {
+    byFacility,
+    totalCounts,
+    extraByFacility,
+    completedCount,
+    completedHours,
+    completedGross,
+    scheduledCount,
+    scheduledHours,
+    scheduledGross,
+    totalCount,
+    totalHours,
+    totalGross,
+    taxAll,
+    taxCompleted,
+  };
+}
+
+function getGoalBase(logged) {
+  const mode = state.settings.goal.mode || 'total_year';
+  const baseByFacility = {};
+  for (const f of state.settings.facilities) {
+    if (mode === 'remaining_after_completed') {
+      baseByFacility[f.id] = logged.byFacility[f.id].completedCount;
+    } else if (mode === 'remaining_after_all') {
+      baseByFacility[f.id] = logged.byFacility[f.id].totalCount;
+    } else {
+      baseByFacility[f.id] = 0;
+    }
+  }
+
+  const baseGross =
+    mode === 'remaining_after_completed'
+      ? logged.completedGross
+      : mode === 'remaining_after_all'
+        ? logged.totalGross
+        : 0;
+
+  return { mode, baseGross, baseByFacility };
+}
+
+function computeGoalSnapshot(logged) {
+  const facilities = state.settings.facilities;
+  const goal = state.settings.goal;
+  const balancerId = facilities.some((f) => f.id === goal.balancerId)
+    ? goal.balancerId
+    : facilities[1]?.id || facilities[0].id;
+  goal.balancerId = balancerId;
+
+  const { mode, baseGross, baseByFacility } = getGoalBase(logged);
+  const combineSameEin = Boolean(state.settings.tax.oviedoOsceolaSameEin);
+
+  const planCounts = {};
+  for (const f of facilities) {
+    planCounts[f.id] = Math.max(0, Math.round(Number(goal.planShifts[f.id]) || 0));
+  }
+
+  // Solve balancer facility against exact IRS MFJ tax engine
+  const solved = solveBalancerShifts({
+    targetNet: Number(goal.targetNet) || 200000,
+    counts: planCounts,
+    balancerId,
+    facilities,
+    taxYear: state.taxYear,
+    taxSettings: state.settings.tax,
+    baseGross,
+    baseByFacility,
+    combineSameEin,
+  });
+
+  planCounts[balancerId] = solved.ceil;
+  goal.planShifts[balancerId] = solved.ceil;
+
+  const totalCountsCombined = {};
+  for (const f of facilities) {
+    totalCountsCombined[f.id] = (baseByFacility[f.id] || 0) + (planCounts[f.id] || 0);
+  }
+
+  const planGross = sumShiftGross(planCounts, facilities, baseGross);
+  const grossByEmp = computeEmployerMap(totalCountsCombined, facilities, combineSameEin);
+  const taxPlan = calculateTaxes({
+    grossIncome: planGross,
+    taxYear: state.taxYear,
+    taxSettings: state.settings.tax,
+    grossByEmployer: grossByEmp,
+  });
+
+  const planTotalShifts = facilities.reduce((acc, f) => acc + (planCounts[f.id] || 0), 0);
+  const planTotalHours = facilities.reduce(
+    (acc, f) => acc + (planCounts[f.id] || 0) * f.shiftHours,
+    0
+  );
+
+  // Solo comparison (if you worked 100% of remaining/annual shifts at one site)
+  const solo = facilities.map((f) => {
+    const s = solveSoloFacilityShifts({
+      targetNet: Number(goal.targetNet) || 200000,
+      facilityId: f.id,
+      facilities,
+      taxYear: state.taxYear,
+      taxSettings: state.settings.tax,
+      baseGross,
+      baseByFacility,
+      combineSameEin,
+    });
+    return {
+      facility: f,
+      shifts: s.ceil,
+      exact: s.exact,
+      hours: s.ceil * f.shiftHours,
+      status: s.status,
+    };
+  });
+
+  return {
+    mode,
+    baseGross,
+    baseByFacility,
+    balancerId,
+    planCounts,
+    solved,
+    taxPlan,
+    planGross,
+    planTotalShifts,
+    planTotalHours,
+    solo,
+  };
+}
+
+function scheduleSaveSettings() {
+  clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = setTimeout(async () => {
+    try {
+      await client.saveSettings(state.taxYear, state.settings);
+    } catch (err) {
+      toast('Could not save settings');
+      console.error(err);
+    }
+  }, 260);
+}
+
+/* ---------------- Bootstrap ---------------- */
+
+async function loadYear(year) {
+  state.taxYear = year;
+  const data = await client.bootstrap(year);
+  state.shifts = data.shifts;
+  state.settings = data.settings;
+  render();
+}
+
+async function init() {
+  applyTheme(state.theme);
+  await client.checkAuth();
+  if (client.authInfo.backendAvailable && !client.authInfo.authenticated) {
+    state.previewAuthScreen = true;
+    state.ready = true;
+    render();
+    return;
+  }
+  await loadYear(state.taxYear);
+  state.ready = true;
+  render();
+}
+
+/* ---------------- Rendering: Icons ---------------- */
+
+const ICONS = {
+  plus: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+  sun: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`,
+  moon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`,
+  trash: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>`,
+  edit: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
+  copy: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  download: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>`,
+  chevL: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>`,
+  chevR: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`,
+  lock: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+  google: `<svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>`,
+  x: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+};
+
+/* ---------------- Rendering: Auth / Sign-In Screen ---------------- */
+
+function renderAuthScreen() {
+  const { backendAvailable, oauthConfigured, allowlistConfigured } = client.authInfo;
+  const app = document.getElementById('app');
+  app.innerHTML = `
+    <div class="auth-shell">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <img src="/favicon.svg" alt="NetPayLog" />
+          <span>NetPayLog</span>
+        </div>
+        <h1 class="auth-title">Private W-2 Shift &amp; Tax Tracker</h1>
+        <p class="auth-desc">
+          Sign in with your approved Gmail account to access your annual shift log, Married Filing Jointly take-home calculator, and after-tax goal planner.
+        </p>
+
+        ${
+          backendAvailable
+            ? `<a href="/auth/google" class="google-btn" id="btn-google-signin">
+                 ${ICONS.google}
+                 <span>Continue with Google</span>
+               </a>`
+            : `<button type="button" class="google-btn" id="btn-enter-preview">
+                 ${ICONS.google}
+                 <span>Sign in with Google (Cloudflare)</span>
+               </button>`
+        }
+
+        <div class="auth-divider">or</div>
+        <button type="button" class="btn" style="width:100%" id="btn-enter-preview">
+          ${backendAvailable ? 'Open Local Preview (Browser Storage)' : 'Return to Local Preview'}
+        </button>
+
+        <div class="auth-meta-list">
+          <div class="auth-meta-row">
+            <span>Host Security</span>
+            <span class="pill-ok">Cloudflare Workers + D1</span>
+          </div>
+          <div class="auth-meta-row">
+            <span>Access Control</span>
+            <span class="${allowlistConfigured ? 'pill-ok' : 'pill-pending'}">
+              ${allowlistConfigured ? 'Allowlist Active' : 'ALLOWED_EMAILS pending'}
+            </span>
+          </div>
+          <div class="auth-meta-row">
+            <span>Google OAuth 2.0</span>
+            <span class="${oauthConfigured ? 'pill-ok' : 'pill-pending'}">
+              ${oauthConfigured ? 'Configured' : 'Secrets pending'}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  app.querySelectorAll('#btn-enter-preview').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      client.useLocalMode();
+      state.previewAuthScreen = false;
+      await loadYear(state.taxYear);
+    });
+  });
+}
+
+/* ---------------- Rendering: Main Shell ---------------- */
+
+function render() {
+  if (!state.ready) return;
+  if (state.previewAuthScreen) {
+    renderAuthScreen();
+    return;
+  }
+
+  const logged = computeLoggedStats();
+  const goalSnap = computeGoalSnapshot(logged);
+  const app = document.getElementById('app');
+
+  const userEmail = client.user?.email || 'Local Preview';
+  const userInitial = (client.user?.name || client.user?.email || 'V').charAt(0).toUpperCase();
+  const isRemote = client.mode === 'remote';
+  const hasSampleShifts = state.shifts.some((s) => String(s.id).startsWith('sample-'));
+
+  app.innerHTML = `
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a href="#" class="brand" id="brand-home">
+          <img src="/favicon.svg" alt="" class="brand-mark" />
+          <span class="brand-title">NetPayLog</span>
+        </a>
+
+        <nav class="nav-tabs" aria-label="Primary navigation">
+          <button type="button" class="nav-tab ${state.activeTab === 'overview' ? 'active' : ''}" data-tab="overview">Overview &amp; Goal</button>
+          <button type="button" class="nav-tab ${state.activeTab === 'shifts' ? 'active' : ''}" data-tab="shifts">Shift Log</button>
+          <button type="button" class="nav-tab ${state.activeTab === 'calendar' ? 'active' : ''}" data-tab="calendar">Calendar</button>
+          <button type="button" class="nav-tab ${state.activeTab === 'taxes' ? 'active' : ''}" data-tab="taxes">Tax &amp; Deductions</button>
+        </nav>
+
+        <div class="topbar-right">
+          <div class="year-switch" role="group" aria-label="Tax year">
+            <button type="button" class="year-btn ${state.taxYear === 2026 ? 'active' : ''}" data-year="2026">2026</button>
+            <button type="button" class="year-btn ${state.taxYear === 2027 ? 'active' : ''}" data-year="2027">2027</button>
+          </div>
+
+          <span class="status-pill ${isRemote ? 'remote' : ''}" title="${isRemote ? 'Synced to private Cloudflare D1 database' : 'Stored locally in this browser until deployed to Cloudflare'}">
+            <span class="status-dot"></span>
+            <span class="status-text">${isRemote ? 'Synced' : 'Local'}</span>
+          </span>
+
+          <button type="button" class="icon-btn" id="btn-theme" title="Toggle light/dark theme" aria-label="Toggle theme">
+            ${state.theme === 'dark' ? ICONS.sun : ICONS.moon}
+          </button>
+
+          <div class="user-menu-wrap">
+            <button type="button" class="avatar-btn" id="btn-user-menu" aria-label="Account menu">
+              ${
+                client.user?.picture
+                  ? `<img src="${esc(client.user.picture)}" alt="" />`
+                  : esc(userInitial)
+              }
+            </button>
+            ${
+              state.menuOpen
+                ? `<div class="dropdown">
+                     <div class="dropdown-header">
+                       <div class="dropdown-email">${esc(userEmail)}</div>
+                       <div class="dropdown-sub">${isRemote ? 'Gmail Allowlist · Cloudflare D1' : 'Browser preview mode'}</div>
+                     </div>
+                     <button type="button" class="dropdown-item" id="menu-export">${ICONS.download} Export JSON Backup</button>
+                     <button type="button" class="dropdown-item" id="menu-auth-preview">${ICONS.lock} ${isRemote ? 'Security Status' : 'Preview Gmail Sign-In'}</button>
+                     ${
+                       isRemote
+                         ? `<button type="button" class="dropdown-item danger" id="menu-signout">Sign Out</button>`
+                         : ''
+                     }
+                   </div>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="main">
+      ${
+        !isRemote && hasSampleShifts && state.activeTab !== 'taxes'
+          ? `<div class="notice info">
+               <span><strong>Sample ${state.taxYear} schedule loaded</strong> so you can explore the live tax calculator and sliders right away. Clear it anytime to start entering your real shifts.</span>
+               <div style="display:flex;gap:8px;">
+                 <button type="button" class="btn btn-sm" id="btn-clear-sample">Clear Sample Shifts</button>
+               </div>
+             </div>`
+          : ''
+      }
+      ${
+        state.activeTab === 'overview'
+          ? renderOverviewTab(logged, goalSnap)
+          : state.activeTab === 'shifts'
+            ? renderShiftsTab(logged)
+            : state.activeTab === 'calendar'
+              ? renderCalendarTab()
+              : renderTaxesTab(logged)
+      }
+    </main>
+
+    ${state.modal ? renderModal() : ''}
+  `;
+
+  bindEvents(logged, goalSnap);
+}
+
+/* ---------------- Tab 1: Overview & Goal ---------------- */
+
+function renderOverviewTab(logged, goalSnap) {
+  const targetNet = Number(state.settings.goal.targetNet) || 200000;
+  const progressPct = Math.min(100, Math.max(0, (logged.taxAll.netTakeHome / targetNet) * 100));
+  const taxForCard = state.taxViewSource === 'plan' ? goalSnap.taxPlan : logged.taxAll;
+  const excessAlert =
+    taxForCard.excessSsCredit > 1
+      ? `<div class="notice warn" style="margin-top:14px;margin-bottom:0;font-size:12.5px;">
+           <span><strong>Multi-employer SS note:</strong> Working across distinct W-2 EINs may withhold ~<strong>${usd(taxForCard.excessSsCredit)}</strong> above the ${state.taxYear} Social Security cap (${usd(taxForCard.ssWageBase)}). Your annual tax calculation already uses the true single-cap amount — you claim the excess back on Form 1040 Schedule 3.</span>
+         </div>`
+      : '';
+
+  return `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">${state.taxYear} Take-Home &amp; Goal Planner</h1>
+        <p class="page-subtitle">Married Filing Jointly · ${state.settings.tax.stateTaxRate > 0 ? `${state.settings.tax.stateTaxRate}% state tax` : 'Florida (0% state tax)'} · Live IRS ${state.taxYear} brackets</p>
+      </div>
+      <div class="head-actions">
+        <button type="button" class="btn" id="btn-open-batch">Batch Add Shifts</button>
+        <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
+      </div>
+    </div>
+
+    <section class="kpi-strip" aria-label="Annual summary">
+      <div class="kpi-card hero">
+        <span class="kpi-label">Projected Net Take-Home (MFJ)</span>
+        <span class="kpi-value">${usd(logged.taxAll.netTakeHome)}</span>
+        <span class="kpi-meta">${pct(progressPct / 100, 1)} of ${usd(targetNet)} goal · ${usd(logged.taxAll.netMonthly)}/mo</span>
+        <div class="kpi-progress"><div class="kpi-progress-fill" style="width:${progressPct.toFixed(1)}%"></div></div>
+      </div>
+
+      <div class="kpi-card">
+        <span class="kpi-label">Completed Shifts (YTD)</span>
+        <span class="kpi-value">${usd(logged.completedGross)}</span>
+        <span class="kpi-meta">${logged.completedCount} shifts · ${num1(logged.completedHours)} hrs · est. ${usd(logged.taxCompleted.netTakeHome)} net</span>
+      </div>
+
+      <div class="kpi-card">
+        <span class="kpi-label">Scheduled Ahead</span>
+        <span class="kpi-value">${usd(logged.scheduledGross)}</span>
+        <span class="kpi-meta">${logged.scheduledCount} shifts · ${num1(logged.scheduledHours)} hrs on books</span>
+      </div>
+
+      <div class="kpi-card">
+        <span class="kpi-label">Total Tax Rate (Logged)</span>
+        <span class="kpi-value">${pct(logged.taxAll.effectiveTaxRate, 1)}</span>
+        <span class="kpi-meta">Marginal: ${pct(logged.taxAll.marginalRate, 0)} · ${usd(logged.taxAll.totalTaxes)} taxes</span>
+      </div>
+    </section>
+
+    <div class="overview-grid">
+      ${renderGoalCard(logged, goalSnap)}
+      ${renderTaxSummaryCard(taxForCard, excessAlert)}
+    </div>
+
+    <section class="fac-mini-grid" aria-label="Facility breakdown">
+      ${state.settings.facilities
+        .map((f) => {
+          const st = logged.byFacility[f.id];
+          const perShift = f.hourlyRate * f.shiftHours;
+          return `
+            <div class="fac-mini">
+              <div class="fac-mini-top">
+                <span style="display:flex;align-items:center;gap:7px;">
+                  <span class="fac-swatch" style="background:${f.color}"></span>
+                  ${esc(f.name)}
+                </span>
+                <span class="mono" style="font-size:11.5px;color:var(--ink-muted)">${usdExact(f.hourlyRate)}/h</span>
+              </div>
+              <div class="fac-mini-val">${usd(st.totalGross)}</div>
+              <div class="fac-mini-counts">
+                ${st.completedCount} done · ${st.scheduledCount} scheduled · ${num1(st.totalHours)} hrs
+              </div>
+              <div class="fac-mini-counts" style="color:var(--ink-muted);font-size:11.5px;">
+                ${f.shiftHours}h shift = ${usd(perShift)} gross
+              </div>
+            </div>
+          `;
+        })
+        .join('')}
+    </section>
+  `;
+}
+
+function renderGoalCard(logged, goalSnap) {
+  const goal = state.settings.goal;
+  const facilities = state.settings.facilities;
+  const targetNet = Number(goal.targetNet) || 200000;
+  const totalPlanGross = facilities.reduce(
+    (sum, f) => sum + goalSnap.planCounts[f.id] * f.hourlyRate * f.shiftHours,
+    0
+  );
+  const badgeClass =
+    goalSnap.solved.status === 'surplus'
+      ? 'surplus'
+      : goalSnap.solved.status === 'unreachable'
+        ? 'short'
+        : 'met';
+  const badgeText =
+    goalSnap.solved.status === 'surplus'
+      ? `Already +${usd(goalSnap.solved.surplus)} over goal`
+      : goalSnap.solved.status === 'unreachable'
+        ? `Short by ${usd(goalSnap.solved.shortfall)}`
+        : `+${usd(goalSnap.taxPlan.netTakeHome - targetNet)} over target`;
+
+  const modeSubtext =
+    goalSnap.mode === 'remaining_after_completed'
+      ? `Additional shifts on top of ${logged.completedCount} completed (${usd(logged.completedGross)} gross)`
+      : goalSnap.mode === 'remaining_after_all'
+        ? `Extra shifts on top of all ${logged.totalCount} logged shifts (${usd(logged.totalGross)} gross)`
+        : `Full calendar year mix from scratch`;
+
+  // Compute approximate max slider bound (adapts if user sets a high goal like $400k)
+  const sliderMax = Math.max(120, Math.ceil((targetNet / 1600) * 1.15 / 10) * 10);
+
+  return `
+    <section class="surface card-pad" id="goal-card">
+      <div class="card-title-row">
+        <div>
+          <h2 class="card-title">Goal Tracker &amp; Shift Mix Solver</h2>
+          <p class="card-desc">${esc(modeSubtext)}</p>
+        </div>
+        <div class="goal-header-controls">
+          <div class="target-input-wrap" title="After-tax take-home goal">
+            <span class="target-prefix">$</span>
+            <input type="number" id="input-goal-target" class="target-input" step="5000" min="10000" max="2000000" value="${targetNet}" aria-label="Target after-tax income" />
+          </div>
+          <div class="segmented" role="group" aria-label="Goal quick presets">
+            ${[150000, 200000, 250000]
+              .map(
+                (amt) =>
+                  `<button type="button" class="seg-btn ${targetNet === amt ? 'active' : ''}" data-goal-preset="${amt}">$${amt / 1000}k</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <div class="segmented" role="group" aria-label="Planning mode">
+          <button type="button" class="seg-btn ${goalSnap.mode === 'total_year' ? 'active' : ''}" data-goal-mode="total_year">Full Year Plan</button>
+          <button type="button" class="seg-btn ${goalSnap.mode === 'remaining_after_completed' ? 'active' : ''}" data-goal-mode="remaining_after_completed">Remaining After Completed</button>
+          <button type="button" class="seg-btn ${goalSnap.mode === 'remaining_after_all' ? 'active' : ''}" data-goal-mode="remaining_after_all">Beyond All Scheduled</button>
+        </div>
+      </div>
+
+      <div class="goal-status-bar">
+        <div>
+          <div class="section-label">Plan Net Take-Home</div>
+          <div class="goal-net-figure" id="goal-net-figure">${usd(goalSnap.taxPlan.netTakeHome)}</div>
+        </div>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
+          <span class="goal-badge ${badgeClass}" id="goal-badge">${badgeText}</span>
+          <span class="kpi-meta" id="goal-totals-meta">
+            ${goalSnap.planTotalShifts} shifts · ${num0(goalSnap.planTotalHours)} hrs · ${(goalSnap.planTotalShifts / 12).toFixed(1)}/mo
+          </span>
+        </div>
+      </div>
+
+      <div class="mix-bar-wrap">
+        <div class="mix-bar" id="goal-mix-bar">
+          ${facilities
+            .map((f) => {
+              const g = goalSnap.planCounts[f.id] * f.hourlyRate * f.shiftHours;
+              const w = totalPlanGross > 0 ? (g / totalPlanGross) * 100 : 0;
+              return `<div class="mix-seg" data-mix-seg="${f.id}" style="width:${w.toFixed(2)}%;background:${f.color}"></div>`;
+            })
+            .join('')}
+        </div>
+        <div class="mix-legend">
+          <div class="legend-items">
+            ${facilities
+              .map(
+                (f) => `<span><span class="legend-dot" style="background:${f.color}"></span>${esc(f.shortName)}</span>`
+              )
+              .join('')}
+          </div>
+          <span id="goal-gross-label" class="tabular">Plan gross: <strong>${usd(goalSnap.planGross)}</strong></span>
+        </div>
+      </div>
+
+      <div class="slider-list">
+        ${facilities
+          .map((f) => {
+            const count = goalSnap.planCounts[f.id];
+            const isBalancer = f.id === goalSnap.balancerId;
+            const hrs = count * f.shiftHours;
+            const gross = hrs * f.hourlyRate;
+            const effNetHr = f.hourlyRate * goalSnap.taxPlan.effectiveTotalKeepRate;
+            const pctFill = Math.min(100, (count / sliderMax) * 100);
+            const exactNote =
+              isBalancer && goalSnap.solved.exact > 0 && Math.abs(goalSnap.solved.exact - count) > 0.02
+                ? ` (exact: ${goalSnap.solved.exact.toFixed(2)})`
+                : '';
+
+            return `
+              <div class="slider-row ${isBalancer ? 'is-balancer' : ''}" data-slider-row="${f.id}" style="--row-color:${f.color}">
+                <div class="slider-top">
+                  <div class="slider-name-group">
+                    <span class="fac-swatch" style="background:${f.color}"></span>
+                    <div>
+                      <div class="fac-name">${esc(f.name)}</div>
+                      <div class="fac-rate">${usdExact(f.hourlyRate)}/hr · ${f.shiftHours}h · ${usd(f.hourlyRate * f.shiftHours)}/shift</div>
+                    </div>
+                  </div>
+                  <button type="button" class="role-btn ${isBalancer ? 'active' : ''}" data-set-balancer="${f.id}">
+                    ${isBalancer ? 'Auto-Balancing ✓' : 'Set as Auto-Balance'}
+                  </button>
+                </div>
+
+                <div class="slider-controls">
+                  <input
+                    type="range"
+                    class="range-input"
+                    min="0"
+                    max="${sliderMax}"
+                    step="1"
+                    value="${count}"
+                    data-shift-slider="${f.id}"
+                    style="background:linear-gradient(to right, ${f.color} 0%, ${f.color} ${pctFill}%, var(--bg-subtle) ${pctFill}%, var(--bg-subtle) 100%);"
+                    aria-label="${esc(f.name)} shifts"
+                  />
+                  <div class="stepper">
+                    <button type="button" class="step-btn" data-step="-1" data-step-fac="${f.id}" aria-label="Decrease ${esc(f.shortName)}">−</button>
+                    <input type="number" class="step-input" min="0" max="500" value="${count}" data-shift-num="${f.id}" aria-label="${esc(f.name)} shift count" />
+                    <button type="button" class="step-btn" data-step="1" data-step-fac="${f.id}" aria-label="Increase ${esc(f.shortName)}">+</button>
+                  </div>
+                </div>
+
+                <div class="slider-meta">
+                  <span data-fac-meta-left="${f.id}">
+                    <strong>${count} shifts</strong>${exactNote} · ${num0(hrs)} hrs · ${usd(gross)} gross
+                  </span>
+                  <span data-fac-meta-right="${f.id}">
+                    Est. <strong>${usdExact(effNetHr)}/hr</strong> net · Logged: ${logged.byFacility[f.id].completedCount} done / ${logged.byFacility[f.id].scheduledCount} sched
+                  </span>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+
+      <div class="goal-footer">
+        <span style="font-size:12px;color:var(--ink-muted)">
+          Drag any slider down — the <strong>Auto-Balancing</strong> facility automatically rises to hold ${usd(targetNet)} after taxes.
+        </span>
+        <button type="button" class="btn btn-sm" id="btn-sync-from-logged">Sync from Logged Shifts</button>
+      </div>
+
+      <div class="solo-compare" aria-label="Solo facility comparison">
+        ${goalSnap.solo
+          .map(
+            (item) => `
+              <div class="solo-tile">
+                <div class="solo-tile-name">
+                  <span class="fac-swatch" style="background:${item.facility.color};width:8px;height:8px;"></span>
+                  If 100% ${esc(item.facility.shortName)}
+                </div>
+                <div class="solo-tile-num">${item.shifts} shifts</div>
+                <div class="solo-tile-sub">${num0(item.hours)} hrs · ${(item.shifts / 12).toFixed(1)}/mo</div>
+              </div>
+            `
+          )
+          .join('')}
+      </div>
+    </section>
+  `;
+}
+
+function renderTaxSummaryCard(t, extraHtml = '') {
+  const gross = t.householdGross || 1;
+  const pctSafe = (v) => (t.householdGross > 0 ? Math.max(0, (v / gross) * 100) : 0);
+
+  return `
+    <section class="surface card-pad" id="tax-summary-card">
+      <div class="card-title-row">
+        <div>
+          <h2 class="card-title">W-2 Tax Breakdown (MFJ)</h2>
+          <p class="card-desc">${t.taxYear} IRS brackets · ${t.useStandardDeduction ? 'Standard' : 'Itemized'} deduction ${usd(t.standardOrItemized)}</p>
+        </div>
+        <div class="segmented" role="group" aria-label="Tax calculation source">
+          <button type="button" class="seg-btn ${state.taxViewSource === 'logged' ? 'active' : ''}" data-tax-src="logged">Logged</button>
+          <button type="button" class="seg-btn ${state.taxViewSource === 'plan' ? 'active' : ''}" data-tax-src="plan">Goal Plan</button>
+        </div>
+      </div>
+
+      <div class="waterfall-bar" title="Where every gross dollar goes">
+        <div class="wf-seg" style="width:${pctSafe(t.netTakeHome).toFixed(2)}%;background:var(--accent)" title="Net Take-Home"></div>
+        <div class="wf-seg" style="width:${pctSafe(t.primaryPreTaxTotal + t.spousePreTax).toFixed(2)}%;background:var(--tax-pretax)" title="Pre-Tax Deductions"></div>
+        <div class="wf-seg" style="width:${pctSafe(t.postTaxTotal).toFixed(2)}%;background:var(--tax-posttax)" title="Post-Tax Deductions"></div>
+        <div class="wf-seg" style="width:${pctSafe(t.federalTax).toFixed(2)}%;background:var(--tax-fed)" title="Federal Income Tax"></div>
+        <div class="wf-seg" style="width:${pctSafe(t.totalFica).toFixed(2)}%;background:var(--tax-fica)" title="FICA (SS + Medicare)"></div>
+        <div class="wf-seg" style="width:${pctSafe(t.stateTax + t.localTax).toFixed(2)}%;background:var(--tax-state)" title="State/Local Tax"></div>
+      </div>
+
+      <div class="ledger-rows">
+        <div class="ledger-row">
+          <span class="ledger-label">Your Gross W-2 Pay</span>
+          <span class="ledger-val">${usd(t.primaryGross)}</span>
+        </div>
+        ${
+          t.spouseGross > 0 || t.otherIncome > 0
+            ? `<div class="ledger-row">
+                 <span class="ledger-label">Spouse / Other Income</span>
+                 <span class="ledger-val">${usd(t.spouseGross + t.otherIncome)}</span>
+               </div>`
+            : ''
+        }
+        ${
+          t.primaryPreTaxTotal + t.spousePreTax > 0
+            ? `<div class="ledger-row">
+                 <span class="ledger-label">
+                   <span class="legend-dot" style="background:var(--tax-pretax);margin:0;"></span>
+                   <span>Pre-Tax Deductions<span class="ledger-sub">401(k)/HSA/Health/FSA</span></span>
+                 </span>
+                 <span class="ledger-val neg">−${usd(t.primaryPreTaxTotal + t.spousePreTax)}</span>
+               </div>`
+            : ''
+        }
+        <div class="ledger-row">
+          <span class="ledger-label">
+            <span>Federal Taxable Income<span class="ledger-sub">AGI ${usd(t.agi)} − ${usd(t.standardOrItemized)} deduction</span></span>
+          </span>
+          <span class="ledger-val">${usd(t.taxableIncome)}</span>
+        </div>
+        <div class="ledger-row">
+          <span class="ledger-label">
+            <span class="legend-dot" style="background:var(--tax-fed);margin:0;"></span>
+            <span>Federal Income Tax<span class="ledger-sub">Effective ${pct(t.effectiveFederalRate, 1)} · Marginal ${pct(t.marginalRate, 0)}${t.creditsApplied > 0 ? ` · −${usd(t.creditsApplied)} credits` : ''}</span></span>
+          </span>
+          <span class="ledger-val neg">−${usd(t.federalTax)}</span>
+        </div>
+        <div class="ledger-row">
+          <span class="ledger-label">
+            <span class="legend-dot" style="background:var(--tax-fica);margin:0;"></span>
+            <span>Social Security (6.2%)<span class="ledger-sub">${t.primarySsCapped ? `Capped at ${usd(t.ssWageBase)}` : `Wage base cap ${usd(t.ssWageBase)}`}</span></span>
+          </span>
+          <span class="ledger-val neg">−${usd(t.socialSecurity)}</span>
+        </div>
+        <div class="ledger-row">
+          <span class="ledger-label">
+            <span class="legend-dot" style="background:var(--tax-fica);margin:0;opacity:.6;"></span>
+            <span>Medicare (1.45%${t.additionalMedicare > 0 ? ' + 0.9%' : ''})<span class="ledger-sub">${t.additionalMedicare > 0 ? `Includes ${usd(t.additionalMedicare)} add'l Medicare > $250k` : '0.9% add’l starts over $250k MFJ'}</span></span>
+          </span>
+          <span class="ledger-val neg">−${usd(t.totalMedicare)}</span>
+        </div>
+        ${
+          t.stateTax + t.localTax > 0
+            ? `<div class="ledger-row">
+                 <span class="ledger-label">
+                   <span class="legend-dot" style="background:var(--tax-state);margin:0;"></span>
+                   <span>State &amp; Local Tax</span>
+                 </span>
+                 <span class="ledger-val neg">−${usd(t.stateTax + t.localTax)}</span>
+               </div>`
+            : ''
+        }
+        ${
+          t.postTaxTotal > 0
+            ? `<div class="ledger-row">
+                 <span class="ledger-label">
+                   <span class="legend-dot" style="background:var(--tax-posttax);margin:0;"></span>
+                   <span>Post-Tax Deductions<span class="ledger-sub">Roth / Disability / Other</span></span>
+                 </span>
+                 <span class="ledger-val neg">−${usd(t.postTaxTotal)}</span>
+               </div>`
+            : ''
+        }
+        <div class="ledger-row total">
+          <span class="ledger-label">
+            <span class="legend-dot" style="background:var(--accent);margin:0;"></span>
+            <span>Net Cash Take-Home<span class="ledger-sub">${usd(t.netMonthly)}/mo · ${usd(t.netBiweekly)} bi-weekly · Keep ${pct(t.effectiveTotalKeepRate, 1)}</span></span>
+          </span>
+          <span class="ledger-val net">${usd(t.netTakeHome)}</span>
+        </div>
+        ${
+          t.retirementSavingsTotal > 0
+            ? `<div class="ledger-row" style="border-bottom:none;padding-top:4px;font-size:12.5px;">
+                 <span class="ledger-label">Cash + Retirement Kept (401k/HSA/Roth)</span>
+                 <span class="ledger-val" style="color:var(--accent-text)">${usd(t.totalKeepIncludingSavings)}</span>
+               </div>`
+            : ''
+        }
+      </div>
+
+      ${extraHtml}
+
+      <div style="margin-top:16px;display:flex;justify-content:flex-end;">
+        <button type="button" class="btn btn-sm btn-ghost" data-jump-tab="taxes">Edit deductions &amp; spouse income →</button>
+      </div>
+    </section>
+  `;
+}
+
+/**
+ * In-place DOM update while dragging goal sliders so dragging runs smoothly at 60fps
+ * without tearing down input focus or pointer capture.
+ */
+function updateGoalLiveDOM(changedId) {
+  const logged = computeLoggedStats();
+  const goalSnap = computeGoalSnapshot(logged);
+  const facilities = state.settings.facilities;
+  const targetNet = Number(state.settings.goal.targetNet) || 200000;
+  const totalPlanGross = facilities.reduce(
+    (sum, f) => sum + goalSnap.planCounts[f.id] * f.hourlyRate * f.shiftHours,
+    0
+  );
+  const sliderMax = Math.max(120, Math.ceil((targetNet / 1600) * 1.15 / 10) * 10);
+
+  const fig = document.getElementById('goal-net-figure');
+  if (fig) fig.textContent = usd(goalSnap.taxPlan.netTakeHome);
+
+  const badge = document.getElementById('goal-badge');
+  if (badge) {
+    badge.className = `goal-badge ${
+      goalSnap.solved.status === 'surplus'
+        ? 'surplus'
+        : goalSnap.solved.status === 'unreachable'
+          ? 'short'
+          : 'met'
+    }`;
+    badge.textContent =
+      goalSnap.solved.status === 'surplus'
+        ? `Already +${usd(goalSnap.solved.surplus)} over goal`
+        : goalSnap.solved.status === 'unreachable'
+          ? `Short by ${usd(goalSnap.solved.shortfall)}`
+          : `+${usd(goalSnap.taxPlan.netTakeHome - targetNet)} over target`;
+  }
+
+  const meta = document.getElementById('goal-totals-meta');
+  if (meta) {
+    meta.textContent = `${goalSnap.planTotalShifts} shifts · ${num0(goalSnap.planTotalHours)} hrs · ${(goalSnap.planTotalShifts / 12).toFixed(1)}/mo`;
+  }
+
+  const grossEl = document.getElementById('goal-gross-label');
+  if (grossEl) grossEl.innerHTML = `Plan gross: <strong>${usd(goalSnap.planGross)}</strong>`;
+
+  for (const f of facilities) {
+    const count = goalSnap.planCounts[f.id];
+    const g = count * f.hourlyRate * f.shiftHours;
+    const w = totalPlanGross > 0 ? (g / totalPlanGross) * 100 : 0;
+    const seg = document.querySelector(`[data-mix-seg="${f.id}"]`);
+    if (seg) seg.style.width = `${w.toFixed(2)}%`;
+
+    const slider = document.querySelector(`[data-shift-slider="${f.id}"]`);
+    if (slider) {
+      const pctFill = Math.min(100, (count / sliderMax) * 100);
+      if (f.id !== changedId) slider.value = String(count);
+      slider.style.background = `linear-gradient(to right, ${f.color} 0%, ${f.color} ${pctFill}%, var(--bg-subtle) ${pctFill}%, var(--bg-subtle) 100%)`;
+    }
+
+    const numInput = document.querySelector(`[data-shift-num="${f.id}"]`);
+    if (numInput && document.activeElement !== numInput) numInput.value = String(count);
+
+    const isBalancer = f.id === goalSnap.balancerId;
+    const exactNote =
+      isBalancer && goalSnap.solved.exact > 0 && Math.abs(goalSnap.solved.exact - count) > 0.02
+        ? ` (exact: ${goalSnap.solved.exact.toFixed(2)})`
+        : '';
+
+    const left = document.querySelector(`[data-fac-meta-left="${f.id}"]`);
+    if (left) {
+      left.innerHTML = `<strong>${count} shifts</strong>${exactNote} · ${num0(count * f.shiftHours)} hrs · ${usd(g)} gross`;
+    }
+    const right = document.querySelector(`[data-fac-meta-right="${f.id}"]`);
+    if (right) {
+      const effNetHr = f.hourlyRate * goalSnap.taxPlan.effectiveTotalKeepRate;
+      right.innerHTML = `Est. <strong>${usdExact(effNetHr)}/hr</strong> net · Logged: ${logged.byFacility[f.id].completedCount} done / ${logged.byFacility[f.id].scheduledCount} sched`;
+    }
+  }
+
+  // If tax summary card is showing "Goal Plan", live-update it too!
+  if (state.taxViewSource === 'plan') {
+    const card = document.getElementById('tax-summary-card');
+    if (card) {
+      const alertHtml =
+        goalSnap.taxPlan.excessSsCredit > 1
+          ? `<div class="notice warn" style="margin-top:14px;margin-bottom:0;font-size:12.5px;"><span><strong>Multi-employer SS note:</strong> Working across distinct W-2 EINs may withhold ~<strong>${usd(goalSnap.taxPlan.excessSsCredit)}</strong> above the ${state.taxYear} Social Security cap (${usd(goalSnap.taxPlan.ssWageBase)}). Credited back on Form 1040 Schedule 3.</span></div>`
+          : '';
+      const temp = document.createElement('div');
+      temp.innerHTML = renderTaxSummaryCard(goalSnap.taxPlan, alertHtml);
+      card.replaceWith(temp.firstElementChild);
+      bindTaxSourceButtons();
+    }
+  }
+}
+
+/* ---------------- Tab 2: Shift Log ---------------- */
+
+function renderShiftsTab(logged) {
+  const { facility, status, search } = state.filters;
+  const q = search.trim().toLowerCase();
+  const filtered = state.shifts.filter((s) => {
+    if (facility !== 'all' && s.facilityId !== facility) return false;
+    if (status !== 'all' && s.status !== status) return false;
+    if (q) {
+      const f = getFacility(s.facilityId);
+      const hay = `${s.shiftDate} ${f.name} ${s.notes || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const filteredGross = filtered.reduce((acc, s) => acc + shiftGross(s), 0);
+  const filteredHours = filtered.reduce((acc, s) => acc + (Number(s.hours) || 0), 0);
+
+  return `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">${state.taxYear} Shift Log</h1>
+        <p class="page-subtitle">${logged.completedCount} completed (${usd(logged.completedGross)}) · ${logged.scheduledCount} scheduled (${usd(logged.scheduledGross)})</p>
+      </div>
+      <div class="head-actions">
+        <button type="button" class="btn" id="btn-export-csv">${ICONS.download} Export CSV</button>
+        <button type="button" class="btn" id="btn-open-batch">Batch Add</button>
+        <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
+      </div>
+    </div>
+
+    <section class="surface">
+      <div class="filter-bar">
+        <div class="filter-group">
+          <select class="select" id="filter-facility" aria-label="Filter by facility">
+            <option value="all" ${facility === 'all' ? 'selected' : ''}>All Facilities</option>
+            ${state.settings.facilities
+              .map((f) => `<option value="${f.id}" ${facility === f.id ? 'selected' : ''}>${esc(f.name)}</option>`)
+              .join('')}
+          </select>
+
+          <select class="select" id="filter-status" aria-label="Filter by status">
+            <option value="all" ${status === 'all' ? 'selected' : ''}>All Statuses</option>
+            <option value="completed" ${status === 'completed' ? 'selected' : ''}>Completed</option>
+            <option value="scheduled" ${status === 'scheduled' ? 'selected' : ''}>Scheduled</option>
+          </select>
+
+          <input type="search" class="input" id="filter-search" placeholder="Search notes or date…" value="${esc(search)}" style="min-width:190px;" />
+        </div>
+
+        <span style="font-size:12.5px;color:var(--ink-secondary)" class="tabular">
+          Showing <strong>${filtered.length}</strong> shifts · ${num1(filteredHours)} hrs · <strong>${usd(filteredGross)}</strong> gross
+        </span>
+      </div>
+
+      ${
+        filtered.length === 0
+          ? `<div class="empty-state">
+               <h3>No shifts match your filter</h3>
+               <p>Add your completed and scheduled shifts for Oviedo FSER, Osceola FSER, and VA Fee Basis to track live W-2 take-home pay.</p>
+               <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+                 <button type="button" class="btn btn-primary" id="btn-empty-add">${ICONS.plus} Log First Shift</button>
+                 ${
+                   state.shifts.length === 0
+                     ? `<button type="button" class="btn" id="btn-load-sample">Load Sample Year</button>`
+                     : ''
+                 }
+               </div>
+             </div>`
+          : `<div class="table-scroll">
+               <table class="data-table">
+                 <thead>
+                   <tr>
+                     <th>Date</th>
+                     <th>Facility</th>
+                     <th>Status</th>
+                     <th class="num-col">Hours</th>
+                     <th class="num-col">Rate</th>
+                     <th class="num-col">Bonus/Diff</th>
+                     <th class="num-col">Gross Pay</th>
+                     <th>Notes</th>
+                     <th class="num-col">Actions</th>
+                   </tr>
+                 </thead>
+                 <tbody>
+                   ${filtered
+                     .map((s) => {
+                       const f = getFacility(s.facilityId);
+                       const g = shiftGross(s);
+                       return `
+                         <tr>
+                           <td class="tabular" style="font-weight:600;white-space:nowrap;">${formatShortDate(s.shiftDate)}</td>
+                           <td>
+                             <span class="fac-pill" style="background:${f.bgTint || 'var(--bg-subtle)'};color:${f.color}">
+                               <span class="fac-swatch" style="background:${f.color};width:7px;height:7px;"></span>
+                               ${esc(f.shortName)}
+                             </span>
+                           </td>
+                           <td>
+                             <button type="button" class="status-toggle-btn ${s.status}" data-toggle-status="${esc(s.id)}" title="Click to toggle completed / scheduled">
+                               ${s.status === 'completed' ? 'Completed' : 'Scheduled'}
+                             </button>
+                           </td>
+                           <td class="num-col">${num1(s.hours)}</td>
+                           <td class="num-col mono" style="font-size:12.5px;">${usdExact(s.hourlyRate)}</td>
+                           <td class="num-col">${s.differential ? usd(s.differential) : '—'}</td>
+                           <td class="num-col" style="font-weight:700;">${usd(g)}</td>
+                           <td style="color:var(--ink-secondary);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.notes || '')}</td>
+                           <td class="num-col">
+                             <button type="button" class="btn-ghost btn-sm" data-edit-shift="${esc(s.id)}" title="Edit">${ICONS.edit}</button>
+                             <button type="button" class="btn-ghost btn-sm" data-dup-shift="${esc(s.id)}" title="Duplicate">${ICONS.copy}</button>
+                             <button type="button" class="btn-danger-ghost" data-del-shift="${esc(s.id)}" title="Delete">${ICONS.trash}</button>
+                           </td>
+                         </tr>
+                       `;
+                     })
+                     .join('')}
+                 </tbody>
+               </table>
+             </div>`
+      }
+    </section>
+  `;
+}
+
+/* ---------------- Tab 3: Calendar ---------------- */
+
+function renderCalendarTab() {
+  const y = state.taxYear;
+  const m = state.calMonth;
+  const firstDay = new Date(y, m, 1);
+  const startDow = firstDay.getDay(); // 0=Sun
+  const daysInMonth = new Date(y, m + 1, 0).getDate();
+  const prevMonthDays = new Date(y, m, 0).getDate();
+  const today = todayIso();
+
+  const monthStr = `${y}-${String(m + 1).padStart(2, '0')}`;
+  const monthShifts = state.shifts.filter((s) => s.shiftDate.startsWith(monthStr));
+  const monthGross = monthShifts.reduce((a, s) => a + shiftGross(s), 0);
+  const monthHours = monthShifts.reduce((a, s) => a + (Number(s.hours) || 0), 0);
+
+  const cells = [];
+  for (let i = startDow - 1; i >= 0; i--) {
+    cells.push({ day: prevMonthDays - i, outside: true, iso: null });
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    cells.push({ day: d, outside: false, iso });
+  }
+  while (cells.length % 7 !== 0) {
+    cells.push({ day: cells.length - startDow - daysInMonth + 1, outside: true, iso: null });
+  }
+
+  return `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">${state.taxYear} Shift Calendar</h1>
+        <p class="page-subtitle">Click any date to log a shift · Solid badge = completed · Dashed = scheduled</p>
+      </div>
+      <div class="head-actions">
+        <button type="button" class="btn" id="btn-open-batch">Batch Add</button>
+        <button type="button" class="btn btn-primary" id="btn-open-add">${ICONS.plus} Log Shift</button>
+      </div>
+    </div>
+
+    <section class="surface" style="overflow:hidden;">
+      <div class="cal-header">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button type="button" class="icon-btn" id="cal-prev" aria-label="Previous month">${ICONS.chevL}</button>
+          <span class="cal-month-title">${formatMonthYear(y, m)}</span>
+          <button type="button" class="icon-btn" id="cal-next" aria-label="Next month">${ICONS.chevR}</button>
+        </div>
+        <span style="font-size:13px;color:var(--ink-secondary)" class="tabular">
+          ${monthShifts.length} shifts · ${num1(monthHours)} hrs · <strong>${usd(monthGross)}</strong> gross
+        </span>
+      </div>
+
+      <div class="cal-grid">
+        ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => `<div class="cal-dow">${d}</div>`).join('')}
+        ${cells
+          .map((c) => {
+            if (c.outside) {
+              return `<div class="cal-cell outside"><span class="cal-day-num">${c.day}</span></div>`;
+            }
+            const dayShifts = state.shifts.filter((s) => s.shiftDate === c.iso);
+            return `
+              <div class="cal-cell ${c.iso === today ? 'today' : ''}" data-cal-date="${c.iso}">
+                <span class="cal-day-num">${c.day}</span>
+                ${dayShifts
+                  .map((s) => {
+                    const f = getFacility(s.facilityId);
+                    const style =
+                      s.status === 'completed'
+                        ? `background:${f.color};color:#fff;`
+                        : `color:${f.color};border:1px dashed ${f.color};background:${f.bgTint || 'transparent'};`;
+                    return `<div class="cal-chip ${s.status}" style="${style}" data-edit-shift="${esc(s.id)}" title="${esc(f.name)} — ${usd(shiftGross(s))}">${esc(f.shortName)} · ${s.hours}h</div>`;
+                  })
+                  .join('')}
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </section>
+  `;
+}
+
+/* ---------------- Tab 4: Tax & Deductions ---------------- */
+
+function renderTaxesTab(logged) {
+  const cfg = getTaxYearConfig(state.taxYear);
+  const tax = state.settings.tax;
+  const t = logged.taxAll;
+
+  return `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">${state.taxYear} Tax &amp; Deductions</h1>
+        <p class="page-subtitle">Customize Married Filing Jointly deductions, spouse W-2 income, state tax, and facility rates.</p>
+      </div>
+      <div class="head-actions">
+        <button type="button" class="btn" id="btn-reset-rates">Reset Default Rates</button>
+      </div>
+    </div>
+
+    <div class="settings-grid">
+      <div style="display:flex;flex-direction:column;gap:20px;">
+        <section class="surface card-pad">
+          <h2 class="card-title" style="margin-bottom:4px;">Pre-Tax &amp; Post-Tax Deductions</h2>
+          <p class="card-desc" style="margin-bottom:16px;">Changes update your net pay and ${usd(state.settings.goal.targetNet)} goal solver instantaneously.</p>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="tax-401k">401(k) / 403(b) / TSP (Pre-Tax) <span class="field-hint">Max ${usd(cfg.limit401k)}</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-401k" class="input" min="0" step="500" data-tax-field="preTax401k" value="${tax.preTax401k}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-hsa">HSA Contribution (Pre-Tax) <span class="field-hint">${usd(cfg.limitHsaSelf)} / ${usd(cfg.limitHsaFamily)}</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-hsa" class="input" min="0" step="100" data-tax-field="preTaxHsa" value="${tax.preTaxHsa}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-health">Health / Dental / Vision <span class="field-hint">Sec. 125 (annual)</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-health" class="input" min="0" step="100" data-tax-field="preTaxHealth" value="${tax.preTaxHealth}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-fsa">FSA (Medical / Dep. Care) <span class="field-hint">Annual</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-fsa" class="input" min="0" step="100" data-tax-field="preTaxFsa" value="${tax.preTaxFsa}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-pre-other">Other Pre-Tax (e.g., 457b) <span class="field-hint">Fed-exempt</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-pre-other" class="input" min="0" step="500" data-tax-field="preTaxOther" value="${tax.preTaxOther}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-roth">Roth 401(k) / Post-Tax Ret. <span class="field-hint">Cash deducted</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-roth" class="input" min="0" step="500" data-tax-field="postTaxRoth" value="${tax.postTaxRoth}" /></div>
+            </div>
+
+            <div class="field full">
+              <label for="tax-post-other">Other Post-Tax Deductions <span class="field-hint">Disability, life ins., parking, dues</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-post-other" class="input" min="0" step="100" data-tax-field="postTaxOther" value="${tax.postTaxOther}" /></div>
+            </div>
+
+            <div class="form-divider">
+              <h3 class="card-title" style="font-size:15px;">Married Filing Jointly &amp; Credits</h3>
+            </div>
+
+            <div class="field">
+              <label for="tax-spouse-gross">Spouse Annual Gross W-2 <span class="field-hint">Optional</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-spouse-gross" class="input" min="0" step="1000" data-tax-field="spouseGrossW2" value="${tax.spouseGrossW2}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-spouse-pre">Spouse Pre-Tax Deductions</label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-spouse-pre" class="input" min="0" step="500" data-tax-field="spousePreTax" value="${tax.spousePreTax}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-other-inc">Other Ordinary Income <span class="field-hint">Interest / bonus</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-other-inc" class="input" min="0" step="500" data-tax-field="otherHouseholdIncome" value="${tax.otherHouseholdIncome}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-credits">Federal Tax Credits <span class="field-hint">e.g. Child Tax Credit</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-credits" class="input" min="0" step="100" data-tax-field="taxCredits" value="${tax.taxCredits}" /></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-state">State Income Tax Rate <span class="field-hint">FL = 0%</span></label>
+              <div class="input-money has-suffix"><input type="number" id="tax-state" class="input" min="0" max="15" step="0.1" data-tax-field="stateTaxRate" value="${tax.stateTaxRate}" /><span class="suffix">%</span></div>
+            </div>
+
+            <div class="field">
+              <label for="tax-local">Local / City Tax Rate</label>
+              <div class="input-money has-suffix"><input type="number" id="tax-local" class="input" min="0" max="5" step="0.1" data-tax-field="localTaxRate" value="${tax.localTaxRate}" /><span class="suffix">%</span></div>
+            </div>
+
+            <div class="field full">
+              <label class="check-row">
+                <input type="checkbox" id="chk-std-ded" ${tax.useStandardDeduction !== false ? 'checked' : ''} />
+                <span>Use ${state.taxYear} IRS Married Filing Jointly Standard Deduction (<strong>${usd(cfg.standardDeductionMfj)}</strong>)</span>
+              </label>
+            </div>
+
+            ${
+              tax.useStandardDeduction === false
+                ? `<div class="field full">
+                     <label for="tax-itemized">Itemized Deductions Amount</label>
+                     <div class="input-money"><span class="prefix">$</span><input type="number" id="tax-itemized" class="input" min="0" step="500" data-tax-field="itemizedDeduction" value="${tax.itemizedDeduction}" /></div>
+                   </div>`
+                : ''
+            }
+
+            <div class="field full">
+              <label class="check-row">
+                <input type="checkbox" id="chk-same-ein" ${tax.oviedoOsceolaSameEin ? 'checked' : ''} />
+                <span>Oviedo &amp; Osceola FSER share the same W-2 employer EIN (no double Social Security withholding between them)</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section class="surface card-pad">
+          <h2 class="card-title" style="margin-bottom:4px;">Facility Rates &amp; Default Shift Hours</h2>
+          <p class="card-desc" style="margin-bottom:14px;">Updates rates used by the Goal Tracker sliders and new shift entries.</p>
+
+          <div class="facility-config-row" style="font-size:11.5px;font-weight:700;color:var(--ink-muted);text-transform:uppercase;letter-spacing:.05em;padding-top:0;">
+            <span></span><span>Facility</span><span>Hourly W-2 ($)</span><span>Shift Hours</span>
+          </div>
+          ${state.settings.facilities
+            .map(
+              (f) => `
+                <div class="facility-config-row">
+                  <span class="fac-swatch" style="background:${f.color}"></span>
+                  <div class="fac-config-name">
+                    <input type="text" class="input" style="width:100%;" data-fac-name="${f.id}" value="${esc(f.name)}" aria-label="Facility name" />
+                  </div>
+                  <div class="input-money"><span class="prefix">$</span><input type="number" class="input" step="0.5" min="0" data-fac-rate="${f.id}" value="${f.hourlyRate}" aria-label="${esc(f.name)} hourly rate" /></div>
+                  <div class="input-money has-suffix"><input type="number" class="input" step="0.5" min="1" max="24" data-fac-hours="${f.id}" value="${f.shiftHours}" aria-label="${esc(f.name)} shift hours" /><span class="suffix">h</span></div>
+                </div>
+              `
+            )
+            .join('')}
+        </section>
+      </div>
+
+      <div class="sticky-summary" style="display:flex;flex-direction:column;gap:20px;">
+        <section class="surface card-pad" id="taxes-tab-summary">
+          <h2 class="card-title" style="margin-bottom:4px;">${state.taxYear} Federal Bracket Breakdown</h2>
+          <p class="card-desc" style="margin-bottom:10px;">Logged shifts taxable income: <strong>${usd(t.taxableIncome)}</strong></p>
+
+          <div class="bracket-list">
+            ${t.brackets
+              .map(
+                (b) => `
+                  <div class="bracket-row" title="${usd(b.taxableAmount)} taxed at ${pct(b.rate, 0)}">
+                    <span class="bracket-rate">${pct(b.rate, 0)}</span>
+                    <div class="bracket-track"><div class="bracket-fill" style="width:${b.fillPct.toFixed(1)}%"></div></div>
+                    <span class="bracket-tax">${usd(b.tax)}</span>
+                  </div>
+                `
+              )
+              .join('')}
+          </div>
+
+          <div class="ledger-rows" style="margin-top:16px;">
+            <div class="ledger-row">
+              <span class="ledger-label">Federal Income Tax</span>
+              <span class="ledger-val">−${usd(t.federalTax)}</span>
+            </div>
+            <div class="ledger-row">
+              <span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span>
+              <span class="ledger-val">−${usd(t.socialSecurity)}</span>
+            </div>
+            <div class="ledger-row">
+              <span class="ledger-label">Medicare + Add’l Medicare</span>
+              <span class="ledger-val">−${usd(t.totalMedicare)}</span>
+            </div>
+            <div class="ledger-row total">
+              <span class="ledger-label">Projected Net Take-Home</span>
+              <span class="ledger-val net">${usd(t.netTakeHome)}</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------------- Modals ---------------- */
+
+function renderModal() {
+  const { type, data } = state.modal;
+
+  if (type === 'shift') {
+    const isEdit = Boolean(data.id);
+    const f = getFacility(data.facilityId);
+    const previewGross = (Number(data.hours) || 0) * (Number(data.hourlyRate) || 0) + (Number(data.differential) || 0);
+
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-header">
+            <h2 class="modal-title" id="modal-title">${isEdit ? 'Edit Shift' : 'Log Shift'}</h2>
+            <button type="button" class="icon-btn" id="modal-close" aria-label="Close">${ICONS.x}</button>
+          </div>
+          <form id="shift-form">
+            <div class="modal-body">
+              <div class="form-grid">
+                <div class="field full">
+                  <label for="sf-facility">Facility</label>
+                  <select id="sf-facility" class="select">
+                    ${state.settings.facilities
+                      .map(
+                        (fac) =>
+                          `<option value="${fac.id}" ${fac.id === f.id ? 'selected' : ''}>${esc(fac.name)} (${usdExact(fac.hourlyRate)}/hr · ${fac.shiftHours}h)</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="sf-date">Shift Date</label>
+                  <input id="sf-date" type="date" class="input" value="${esc(data.shiftDate)}" required />
+                </div>
+
+                <div class="field">
+                  <label for="sf-status">Status</label>
+                  <select id="sf-status" class="select">
+                    <option value="completed" ${data.status === 'completed' ? 'selected' : ''}>Completed</option>
+                    <option value="scheduled" ${data.status === 'scheduled' ? 'selected' : ''}>Scheduled</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="sf-hours">Hours</label>
+                  <input id="sf-hours" type="number" step="0.25" min="0.25" max="48" class="input" value="${data.hours}" required />
+                </div>
+
+                <div class="field">
+                  <label for="sf-rate">Hourly Rate ($)</label>
+                  <input id="sf-rate" type="number" step="0.5" min="0" class="input" value="${data.hourlyRate}" required />
+                </div>
+
+                <div class="field full">
+                  <label for="sf-diff">Bonus / Holiday Differential ($) <span class="field-hint">Optional</span></label>
+                  <input id="sf-diff" type="number" step="10" class="input" value="${data.differential || 0}" />
+                </div>
+
+                <div class="field full">
+                  <label for="sf-notes">Notes <span class="field-hint">Optional</span></label>
+                  <input id="sf-notes" type="text" class="input" placeholder="e.g. Night shift, extra coverage…" value="${esc(data.notes || '')}" />
+                </div>
+              </div>
+
+              <div class="shift-preview-box">
+                <span>Shift Gross Pay</span>
+                <span id="sf-preview-gross" class="tabular">${usdExact(previewGross)}</span>
+              </div>
+            </div>
+            <div class="modal-footer">
+              ${
+                isEdit
+                  ? `<button type="button" class="btn btn-danger-ghost" id="sf-delete" style="margin-right:auto;color:var(--danger);">Delete</button>`
+                  : ''
+              }
+              <button type="button" class="btn" id="modal-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary">${isEdit ? 'Save Changes' : 'Add Shift'}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  if (type === 'batch') {
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-header">
+            <h2 class="modal-title" id="modal-title">Batch Add Shifts</h2>
+            <button type="button" class="icon-btn" id="modal-close" aria-label="Close">${ICONS.x}</button>
+          </div>
+          <form id="batch-form">
+            <div class="modal-body">
+              <p class="card-desc" style="margin-bottom:14px;">Quickly log multiple shifts at once for a single facility — great for entering a whole month's schedule.</p>
+              <div class="form-grid">
+                <div class="field full">
+                  <label for="bf-facility">Facility</label>
+                  <select id="bf-facility" class="select">
+                    ${state.settings.facilities
+                      .map((fac) => `<option value="${fac.id}">${esc(fac.name)} (${usdExact(fac.hourlyRate)}/hr · ${fac.shiftHours}h)</option>`)
+                      .join('')}
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="bf-count">Number of Shifts</label>
+                  <input id="bf-count" type="number" min="1" max="100" value="4" class="input" required />
+                </div>
+
+                <div class="field">
+                  <label for="bf-status">Status</label>
+                  <select id="bf-status" class="select">
+                    <option value="scheduled">Scheduled</option>
+                    <option value="completed">Completed</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="bf-start">Starting Date</label>
+                  <input id="bf-start" type="date" class="input" value="${state.taxYear}-${String(new Date().getMonth() + 1).padStart(2, '0')}-01" required />
+                </div>
+
+                <div class="field">
+                  <label for="bf-spacing">Days Between Shifts</label>
+                  <input id="bf-spacing" type="number" min="1" max="30" value="7" class="input" required />
+                </div>
+
+                <div class="field full">
+                  <label for="bf-notes">Notes (applied to all)</label>
+                  <input id="bf-notes" type="text" class="input" placeholder="e.g. Monthly block" />
+                </div>
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn" id="modal-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary">Add Shifts</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  return '';
+}
+
+/* ---------------- Event Binding ---------------- */
+
+function bindTaxSourceButtons() {
+  document.querySelectorAll('[data-tax-src]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taxViewSource = btn.dataset.taxSrc;
+      render();
+    });
+  });
+}
+
+function bindEvents(logged, goalSnap) {
+  // Brand & nav tabs
+  document.getElementById('brand-home')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    state.activeTab = 'overview';
+    render();
+  });
+
+  document.querySelectorAll('[data-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.dataset.tab;
+      state.menuOpen = false;
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-jump-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.dataset.jumpTab;
+      render();
+    });
+  });
+
+  // Year switch
+  document.querySelectorAll('[data-year]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const y = Number(btn.dataset.year);
+      if (y === state.taxYear) return;
+      await loadYear(y);
+      toast(`Switched to ${y} tax year`);
+    });
+  });
+
+  // Theme toggle
+  document.getElementById('btn-theme')?.addEventListener('click', () => {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    render();
+  });
+
+  // Account menu
+  document.getElementById('btn-user-menu')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.menuOpen = !state.menuOpen;
+    render();
+  });
+
+  document.getElementById('menu-export')?.addEventListener('click', () => {
+    state.menuOpen = false;
+    client.exportBackup(state.taxYear);
+    render();
+  });
+
+  document.getElementById('menu-auth-preview')?.addEventListener('click', () => {
+    state.menuOpen = false;
+    state.previewAuthScreen = true;
+    render();
+  });
+
+  document.getElementById('menu-signout')?.addEventListener('click', () => client.signOut());
+
+  // Close dropdown on outside click
+  if (state.menuOpen) {
+    const closeMenu = () => {
+      state.menuOpen = false;
+      render();
+    };
+    setTimeout(() => document.addEventListener('click', closeMenu, { once: true }), 0);
+  }
+
+  // Clear sample shifts
+  document.getElementById('btn-clear-sample')?.addEventListener('click', async () => {
+    await client.clearShifts(state.taxYear);
+    state.shifts = [];
+    toast(`Cleared ${state.taxYear} sample shifts`);
+    render();
+  });
+
+  // Open modals
+  const openAddShift = (dateOverride) => {
+    const defFac = state.settings.facilities[1] || state.settings.facilities[0];
+    const defaultDate =
+      dateOverride ||
+      (todayIso().startsWith(String(state.taxYear)) ? todayIso() : `${state.taxYear}-01-15`);
+    state.modal = {
+      type: 'shift',
+      data: {
+        facilityId: defFac.id,
+        shiftDate: defaultDate,
+        hours: defFac.shiftHours,
+        hourlyRate: defFac.hourlyRate,
+        status: 'scheduled',
+        differential: 0,
+        notes: '',
+      },
+    };
+    render();
+  };
+
+  document.getElementById('btn-open-add')?.addEventListener('click', () => openAddShift());
+  document.getElementById('btn-empty-add')?.addEventListener('click', () => openAddShift());
+  document.getElementById('btn-open-batch')?.addEventListener('click', () => {
+    state.modal = { type: 'batch', data: {} };
+    render();
+  });
+
+  document.getElementById('btn-load-sample')?.addEventListener('click', async () => {
+    const samples = buildSampleShifts(state.taxYear);
+    await client.bulkCreateShifts(samples, state.taxYear);
+    await loadYear(state.taxYear);
+    toast(`Loaded sample ${state.taxYear} shifts`);
+  });
+
+  bindTaxSourceButtons();
+
+  // Goal Target input & presets
+  const targetInput = document.getElementById('input-goal-target');
+  if (targetInput) {
+    targetInput.addEventListener('input', () => {
+      const val = Math.max(0, Number(targetInput.value) || 0);
+      state.settings.goal.targetNet = val;
+      updateGoalLiveDOM(null);
+      scheduleSaveSettings();
+    });
+    targetInput.addEventListener('change', () => render());
+  }
+
+  document.querySelectorAll('[data-goal-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.settings.goal.targetNet = Number(btn.dataset.goalPreset);
+      scheduleSaveSettings();
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-goal-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.settings.goal.mode = btn.dataset.goalMode;
+      scheduleSaveSettings();
+      render();
+    });
+  });
+
+  // Set Auto-Balance role
+  document.querySelectorAll('[data-set-balancer]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.settings.goal.balancerId = btn.dataset.setBalancer;
+      scheduleSaveSettings();
+      render();
+    });
+  });
+
+  // Coupled range sliders (live 60fps in-place update!)
+  document.querySelectorAll('[data-shift-slider]').forEach((slider) => {
+    slider.addEventListener('input', () => {
+      const fid = slider.dataset.shiftSlider;
+      const val = Math.max(0, Math.round(Number(slider.value) || 0));
+
+      // If the user explicitly drags the balancer slider, swap balancer to another facility
+      // so the user always sees one slider compensate when they drag another!
+      if (fid === state.settings.goal.balancerId) {
+        const alt = state.settings.facilities.find((x) => x.id !== fid);
+        if (alt) {
+          state.settings.goal.balancerId = alt.id;
+          // Reflect active pill change cleanly
+          document.querySelectorAll('[data-set-balancer]').forEach((b) => {
+            const active = b.dataset.setBalancer === alt.id;
+            b.classList.toggle('active', active);
+            b.textContent = active ? 'Auto-Balancing ✓' : 'Set as Auto-Balance';
+          });
+          document.querySelectorAll('[data-slider-row]').forEach((r) => {
+            r.classList.toggle('is-balancer', r.dataset.sliderRow === alt.id);
+          });
+        }
+      }
+
+      state.settings.goal.planShifts[fid] = val;
+      updateGoalLiveDOM(fid);
+    });
+    slider.addEventListener('change', () => {
+      scheduleSaveSettings();
+    });
+  });
+
+  // Numeric shift inputs
+  document.querySelectorAll('[data-shift-num]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const fid = inp.dataset.shiftNum;
+      const val = Math.max(0, Math.round(Number(inp.value) || 0));
+      if (fid === state.settings.goal.balancerId) {
+        const alt = state.settings.facilities.find((x) => x.id !== fid);
+        if (alt) state.settings.goal.balancerId = alt.id;
+      }
+      state.settings.goal.planShifts[fid] = val;
+      updateGoalLiveDOM(fid);
+      scheduleSaveSettings();
+    });
+    inp.addEventListener('change', () => render());
+  });
+
+  // Stepper buttons
+  document.querySelectorAll('[data-step-fac]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const fid = btn.dataset.stepFac;
+      const delta = Number(btn.dataset.step);
+      const cur = Number(state.settings.goal.planShifts[fid]) || 0;
+      const next = Math.max(0, cur + delta);
+      if (fid === state.settings.goal.balancerId) {
+        const alt = state.settings.facilities.find((x) => x.id !== fid);
+        if (alt) state.settings.goal.balancerId = alt.id;
+      }
+      state.settings.goal.planShifts[fid] = next;
+      scheduleSaveSettings();
+      render();
+    });
+  });
+
+  // Sync sliders from logged shifts
+  document.getElementById('btn-sync-from-logged')?.addEventListener('click', () => {
+    for (const f of state.settings.facilities) {
+      state.settings.goal.planShifts[f.id] = logged.byFacility[f.id].totalCount;
+    }
+    state.settings.goal.mode = 'total_year';
+    scheduleSaveSettings();
+    toast('Synced sliders to your logged shifts');
+    render();
+  });
+
+  // Shift Log filters
+  document.getElementById('filter-facility')?.addEventListener('change', (e) => {
+    state.filters.facility = e.target.value;
+    render();
+  });
+  document.getElementById('filter-status')?.addEventListener('change', (e) => {
+    state.filters.status = e.target.value;
+    render();
+  });
+  document.getElementById('filter-search')?.addEventListener('input', (e) => {
+    state.filters.search = e.target.value;
+    const pos = e.target.selectionStart;
+    render();
+    const el = document.getElementById('filter-search');
+    if (el) {
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    }
+  });
+
+  // Export CSV
+  document.getElementById('btn-export-csv')?.addEventListener('click', () => {
+    const header = ['Date', 'Facility', 'Status', 'Hours', 'HourlyRate', 'Differential', 'GrossPay', 'Notes'];
+    const rows = state.shifts.map((s) => {
+      const f = getFacility(s.facilityId);
+      return [
+        s.shiftDate,
+        `"${f.name.replace(/"/g, '""')}"`,
+        s.status,
+        s.hours,
+        s.hourlyRate,
+        s.differential || 0,
+        shiftGross(s).toFixed(2),
+        `"${String(s.notes || '').replace(/"/g, '""')}"`,
+      ].join(',');
+    });
+    const blob = new Blob([[header.join(','), ...rows].join('\n')], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `netpaylog-shifts-${state.taxYear}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast('Exported CSV');
+  });
+
+  // Shift row actions
+  document.querySelectorAll('[data-toggle-status]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const s = state.shifts.find((x) => x.id === btn.dataset.toggleStatus);
+      if (!s) return;
+      const updated = { ...s, status: s.status === 'completed' ? 'scheduled' : 'completed' };
+      await client.updateShift(updated);
+      Object.assign(s, updated);
+      toast(`Marked ${updated.status}`);
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-edit-shift]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const s = state.shifts.find((x) => x.id === el.dataset.editShift);
+      if (!s) return;
+      state.modal = { type: 'shift', data: { ...s } };
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-dup-shift]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const s = state.shifts.find((x) => x.id === btn.dataset.dupShift);
+      if (!s) return;
+      const copy = { ...s };
+      delete copy.id;
+      const created = await client.createShift(copy);
+      state.shifts.push(created);
+      state.shifts.sort((a, b) => a.shiftDate.localeCompare(b.shiftDate));
+      toast('Duplicated shift');
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-del-shift]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.delShift;
+      await client.deleteShift(id, state.taxYear);
+      state.shifts = state.shifts.filter((x) => x.id !== id);
+      toast('Shift deleted');
+      render();
+    });
+  });
+
+  // Calendar actions
+  document.getElementById('cal-prev')?.addEventListener('click', () => {
+    state.calMonth = (state.calMonth + 11) % 12;
+    render();
+  });
+  document.getElementById('cal-next')?.addEventListener('click', () => {
+    state.calMonth = (state.calMonth + 1) % 12;
+    render();
+  });
+  document.querySelectorAll('[data-cal-date]').forEach((cell) => {
+    cell.addEventListener('click', () => openAddShift(cell.dataset.calDate));
+  });
+
+  // Tax & Deductions form
+  document.querySelectorAll('[data-tax-field]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const field = inp.dataset.taxField;
+      state.settings.tax[field] = Math.max(0, Number(inp.value) || 0);
+      scheduleSaveSettings();
+      // Update sticky bracket summary in place without losing focus
+      const updatedStats = computeLoggedStats();
+      const box = document.getElementById('taxes-tab-summary');
+      if (box) {
+        const t = updatedStats.taxAll;
+        const rowsHtml = `
+          <h2 class="card-title" style="margin-bottom:4px;">${state.taxYear} Federal Bracket Breakdown</h2>
+          <p class="card-desc" style="margin-bottom:10px;">Logged shifts taxable income: <strong>${usd(t.taxableIncome)}</strong></p>
+          <div class="bracket-list">
+            ${t.brackets
+              .map(
+                (b) => `
+                  <div class="bracket-row" title="${usd(b.taxableAmount)} taxed at ${pct(b.rate, 0)}">
+                    <span class="bracket-rate">${pct(b.rate, 0)}</span>
+                    <div class="bracket-track"><div class="bracket-fill" style="width:${b.fillPct.toFixed(1)}%"></div></div>
+                    <span class="bracket-tax">${usd(b.tax)}</span>
+                  </div>
+                `
+              )
+              .join('')}
+          </div>
+          <div class="ledger-rows" style="margin-top:16px;">
+            <div class="ledger-row"><span class="ledger-label">Federal Income Tax</span><span class="ledger-val">−${usd(t.federalTax)}</span></div>
+            <div class="ledger-row"><span class="ledger-label">Social Security (Cap ${usd(t.ssWageBase)})</span><span class="ledger-val">−${usd(t.socialSecurity)}</span></div>
+            <div class="ledger-row"><span class="ledger-label">Medicare + Add’l Medicare</span><span class="ledger-val">−${usd(t.totalMedicare)}</span></div>
+            <div class="ledger-row total"><span class="ledger-label">Projected Net Take-Home</span><span class="ledger-val net">${usd(t.netTakeHome)}</span></div>
+          </div>
+        `;
+        box.innerHTML = rowsHtml;
+      }
+    });
+  });
+
+  document.getElementById('chk-std-ded')?.addEventListener('change', (e) => {
+    state.settings.tax.useStandardDeduction = e.target.checked;
+    scheduleSaveSettings();
+    render();
+  });
+
+  document.getElementById('chk-same-ein')?.addEventListener('change', (e) => {
+    state.settings.tax.oviedoOsceolaSameEin = e.target.checked;
+    scheduleSaveSettings();
+    toast('Updated W-2 EIN grouping');
+  });
+
+  document.querySelectorAll('[data-fac-name]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const f = getFacility(inp.dataset.facName);
+      f.name = inp.value;
+      scheduleSaveSettings();
+    });
+  });
+  document.querySelectorAll('[data-fac-rate]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const f = getFacility(inp.dataset.facRate);
+      f.hourlyRate = Math.max(0, Number(inp.value) || 0);
+      scheduleSaveSettings();
+    });
+  });
+  document.querySelectorAll('[data-fac-hours]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const f = getFacility(inp.dataset.facHours);
+      f.shiftHours = Math.max(0.5, Number(inp.value) || 1);
+      scheduleSaveSettings();
+    });
+  });
+
+  document.getElementById('btn-reset-rates')?.addEventListener('click', () => {
+    state.settings.facilities = createDefaultSettings(state.taxYear).facilities;
+    scheduleSaveSettings();
+    toast('Reset Oviedo, Osceola & VA default rates');
+    render();
+  });
+
+  // Modal bindings
+  const closeModal = () => {
+    state.modal = null;
+    render();
+  };
+  document.getElementById('modal-close')?.addEventListener('click', closeModal);
+  document.getElementById('modal-cancel')?.addEventListener('click', closeModal);
+  document.getElementById('modal-backdrop')?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-backdrop') closeModal();
+  });
+
+  // Shift form handlers
+  const shiftForm = document.getElementById('shift-form');
+  if (shiftForm) {
+    const facSel = document.getElementById('sf-facility');
+    const hrsInp = document.getElementById('sf-hours');
+    const rateInp = document.getElementById('sf-rate');
+    const diffInp = document.getElementById('sf-diff');
+    const preview = document.getElementById('sf-preview-gross');
+
+    const updatePreview = () => {
+      const g = (Number(hrsInp.value) || 0) * (Number(rateInp.value) || 0) + (Number(diffInp.value) || 0);
+      preview.textContent = usdExact(g);
+    };
+
+    facSel.addEventListener('change', () => {
+      const f = getFacility(facSel.value);
+      hrsInp.value = f.shiftHours;
+      rateInp.value = f.hourlyRate;
+      updatePreview();
+    });
+    hrsInp.addEventListener('input', updatePreview);
+    rateInp.addEventListener('input', updatePreview);
+    diffInp.addEventListener('input', updatePreview);
+
+    document.getElementById('sf-delete')?.addEventListener('click', async () => {
+      const id = state.modal.data.id;
+      await client.deleteShift(id, state.taxYear);
+      state.shifts = state.shifts.filter((x) => x.id !== id);
+      state.modal = null;
+      toast('Shift deleted');
+      render();
+    });
+
+    shiftForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const shiftDate = document.getElementById('sf-date').value;
+      const shiftYear = Number(shiftDate.slice(0, 4)) || state.taxYear;
+      const payload = {
+        ...state.modal.data,
+        facilityId: facSel.value,
+        shiftDate,
+        taxYear: shiftYear,
+        status: document.getElementById('sf-status').value,
+        hours: Number(hrsInp.value),
+        hourlyRate: Number(rateInp.value),
+        differential: Number(diffInp.value) || 0,
+        notes: document.getElementById('sf-notes').value.trim(),
+      };
+
+      if (payload.id) {
+        const updated = await client.updateShift(payload);
+        const idx = state.shifts.findIndex((x) => x.id === updated.id);
+        if (idx !== -1) state.shifts[idx] = updated;
+        toast('Shift updated');
+      } else {
+        const created = await client.createShift(payload);
+        if (created.taxYear === state.taxYear) {
+          state.shifts.push(created);
+        } else {
+          toast(`Saved to ${created.taxYear} calendar`);
+        }
+        toast('Shift added');
+      }
+      state.shifts.sort((a, b) => a.shiftDate.localeCompare(b.shiftDate));
+      state.modal = null;
+      render();
+    });
+  }
+
+  // Batch add form
+  const batchForm = document.getElementById('batch-form');
+  if (batchForm) {
+    batchForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = getFacility(document.getElementById('bf-facility').value);
+      const count = Math.min(100, Math.max(1, Number(document.getElementById('bf-count').value) || 1));
+      const status = document.getElementById('bf-status').value;
+      const start = document.getElementById('bf-start').value;
+      const spacing = Math.max(1, Number(document.getElementById('bf-spacing').value) || 7);
+      const notes = document.getElementById('bf-notes').value.trim();
+
+      const [sy, sm, sd] = start.split('-').map(Number);
+      const items = [];
+      for (let i = 0; i < count; i++) {
+        const dt = new Date(sy, sm - 1, sd + i * spacing);
+        const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+        items.push({
+          taxYear: dt.getFullYear(),
+          facilityId: f.id,
+          shiftDate: iso,
+          hours: f.shiftHours,
+          hourlyRate: f.hourlyRate,
+          status,
+          differential: 0,
+          notes,
+        });
+      }
+      await client.bulkCreateShifts(items, state.taxYear);
+      await loadYear(state.taxYear);
+      state.modal = null;
+      toast(`Added ${count} ${f.shortName} shifts`);
+      render();
+    });
+  }
+}
+
+init();

@@ -1,0 +1,15 @@
+# Local Cloudflare Worker secrets (NEVER commit this file!)
+# Copy to .dev.vars and fill in real values for `npm run cf:dev`
+
+# Comma-separated list of Gmail addresses allowed to log in (case-insensitive)
+ALLOWED_EMAILS="yourname@gmail.com"
+
+# Google Cloud Console OAuth 2.0 Web Client credentials
+# Authorized redirect URI (local): http://127.0.0.1:8787/auth/google/callback
+# Authorized redirect URI (prod):  https://netpaylog.<your-subdomain>.workers.dev/auth/google/callback
+GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
+GOOGLE_CLIENT_SECRET="your-client-secret"
+
+# Optional: set to "true" ONLY for local development without Google OAuth
+LOCAL_DEV_BYPASS="true"
+LOCAL_DEV_EMAIL="local-dev@gmail.com"

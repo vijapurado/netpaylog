@@ -1,0 +1,132 @@
+/**
+ * Default facility definitions and IRS tax year constants (2026 & 2027).
+ * All rates and hours match Oviedo FSER, Osceola FSER, and VA Fee Basis W-2 schedules.
+ */
+
+export const DEFAULT_FACILITIES = [
+  {
+    id: 'oviedo',
+    name: 'Oviedo Free Standing ER',
+    shortName: 'Oviedo FSER',
+    hourlyRate: 202.5,
+    shiftHours: 12,
+    color: '#2B628A',
+    bgTint: 'rgba(43, 98, 138, 0.10)',
+    employerGroup: 'oviedo', // Used to estimate excess Social Security withholding across distinct EINs
+    taxNote: 'W-2 · 12h shift ($2,430 gross)',
+  },
+  {
+    id: 'osceola',
+    name: 'Osceola Free Standing ER',
+    shortName: 'Osceola FSER',
+    hourlyRate: 235.0,
+    shiftHours: 12,
+    color: '#0F6A52',
+    bgTint: 'rgba(15, 106, 82, 0.10)',
+    employerGroup: 'osceola',
+    taxNote: 'W-2 · 12h shift ($2,820 gross)',
+  },
+  {
+    id: 'va',
+    name: 'VA Fee Basis',
+    shortName: 'VA Fee Basis',
+    hourlyRate: 265.0,
+    shiftHours: 10,
+    color: '#A36216',
+    bgTint: 'rgba(163, 98, 22, 0.11)',
+    employerGroup: 'va',
+    taxNote: 'Federal W-2 · 10h shift ($2,650 gross)',
+  },
+];
+
+export const DEFAULT_TAX_SETTINGS = {
+  filingStatus: 'mfj', // Married Filing Jointly
+  spouseGrossW2: 0,
+  spousePreTax: 0,
+  otherHouseholdIncome: 0, // Bonus / interest / supplemental ordinary income
+  useStandardDeduction: true,
+  itemizedDeduction: 0,
+  preTax401k: 0,
+  preTaxHsa: 0,
+  preTaxHealth: 0, // Health / Dental / Vision premiums (Section 125 - also FICA exempt)
+  preTaxFsa: 0, // Medical/Dep Care FSA (Section 125 - also FICA exempt)
+  preTaxOther: 0, // Other pre-tax federal deductions (e.g., 457b / traditional TSP)
+  postTaxRoth: 0, // Roth 401(k)/TSP or post-tax IRA (reduces cash take-home, NOT taxable income)
+  postTaxOther: 0, // Disability, life insurance, union dues, parking, etc.
+  taxCredits: 0, // e.g., Child Tax Credit ($2,200/$2,300 per child)
+  stateTaxRate: 0, // Florida = 0%
+  localTaxRate: 0,
+  additionalWithholding: 0, // Extra annual Form W-4 Step 4(c) withholding (informational cash check)
+  oviedoOsceolaSameEin: false, // Toggle if Oviedo & Osceola share the same W-2 employer EIN
+};
+
+export const DEFAULT_GOAL_SETTINGS = {
+  targetNet: 200000,
+  mode: 'total_year', // 'total_year' | 'remaining_after_completed' | 'remaining_after_all'
+  balancerId: 'osceola', // Facility whose slider auto-compensates
+  lockedIds: [], // Facilities excluded from spillover adjustments
+  planShifts: {
+    oviedo: 35,
+    osceola: 40,
+    va: 25,
+  },
+};
+
+export function createDefaultSettings(taxYear) {
+  return {
+    taxYear,
+    facilities: DEFAULT_FACILITIES.map((f) => ({ ...f })),
+    tax: { ...DEFAULT_TAX_SETTINGS },
+    goal: {
+      ...DEFAULT_GOAL_SETTINGS,
+      planShifts: { ...DEFAULT_GOAL_SETTINGS.planShifts },
+      lockedIds: [],
+    },
+  };
+}
+
+/**
+ * Generates realistic example shifts for first-time exploration (clearly labeled as sample data
+ * and removable in one click). Returns shifts spanning the selected calendar year.
+ */
+export function buildSampleShifts(taxYear) {
+  const mk = (id, facilityId, date, status, diff = 0, notes = '') => {
+    const f = DEFAULT_FACILITIES.find((x) => x.id === facilityId);
+    return {
+      id,
+      taxYear,
+      facilityId,
+      shiftDate: date,
+      hours: f.shiftHours,
+      hourlyRate: f.hourlyRate,
+      status,
+      differential: diff,
+      notes,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+  };
+
+  // Sample pattern representing a realistic partial year of ER + VA shifts
+  const y = taxYear;
+  return [
+    mk(`sample-${y}-01`, 'oviedo', `${y}-01-06`, 'completed', 0, 'Day shift 7a–7p'),
+    mk(`sample-${y}-02`, 'osceola', `${y}-01-12`, 'completed', 0, 'Mid shift'),
+    mk(`sample-${y}-03`, 'va', `${y}-01-19`, 'completed', 0, 'VA clinic/ED block'),
+    mk(`sample-${y}-04`, 'oviedo', `${y}-02-03`, 'completed', 0, ''),
+    mk(`sample-${y}-05`, 'osceola', `${y}-02-14`, 'completed', 0, 'Holiday coverage'),
+    mk(`sample-${y}-06`, 'va', `${y}-02-22`, 'completed', 0, ''),
+    mk(`sample-${y}-07`, 'osceola', `${y}-03-08`, 'completed', 0, ''),
+    mk(`sample-${y}-08`, 'oviedo', `${y}-03-17`, 'completed', 0, ''),
+    mk(`sample-${y}-09`, 'va', `${y}-03-26`, 'completed', 0, ''),
+    mk(`sample-${y}-10`, 'osceola', `${y}-04-05`, 'completed', 0, ''),
+    mk(`sample-${y}-11`, 'oviedo', `${y}-04-16`, 'completed', 0, ''),
+    mk(`sample-${y}-12`, 'va', `${y}-04-28`, 'completed', 0, ''),
+    mk(`sample-${y}-13`, 'osceola', `${y}-05-10`, 'scheduled', 0, 'Confirmed'),
+    mk(`sample-${y}-14`, 'oviedo', `${y}-05-18`, 'scheduled', 0, 'Confirmed'),
+    mk(`sample-${y}-15`, 'va', `${y}-05-24`, 'scheduled', 0, 'Pending badge renewal'),
+    mk(`sample-${y}-16`, 'osceola', `${y}-06-07`, 'scheduled', 0, ''),
+    mk(`sample-${y}-17`, 'oviedo', `${y}-06-15`, 'scheduled', 0, ''),
+    mk(`sample-${y}-18`, 'va', `${y}-06-27`, 'scheduled', 0, ''),
+  ];
+}

@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import { calculateTaxes, getTaxYearConfig } from '../src/js/taxEngine.js';
+import { solveBalancerShifts, solveSoloFacilityShifts } from '../src/js/goalSolver.js';
+import { DEFAULT_FACILITIES } from '../src/js/constants.js';
+
+function approx(actual, expected, tol = 1.0, label = '') {
+  assert.ok(
+    Math.abs(actual - expected) <= tol,
+    `${label}: expected ~${expected}, got ${actual} (diff ${Math.abs(actual - expected).toFixed(2)})`
+  );
+}
+
+console.log('Running NetPayLog tax engine & goal solver tests...\n');
+
+// 1. 2026 MFJ exact bracket test ($280,000 gross, standard deduction $32,200, FL 0% state)
+{
+  const res = calculateTaxes({ grossIncome: 280000, taxYear: 2026 });
+  // Taxable income = 280,000 - 32,200 = 247,800
+  // 10%: 24,800 * 0.10 = 2,480
+  // 12%: (100,800 - 24,800) * 0.12 = 76,000 * 0.12 = 9,120 (cum 11,600)
+  // 22%: (211,400 - 100,800) * 0.22 = 110,600 * 0.22 = 24,332 (cum 35,932)
+  // 24%: (247,800 - 211,400) * 0.24 = 36,400 * 0.24 = 8,736 (total 44,668)
+  approx(res.taxableIncome, 247800, 0.01, '2026 taxableIncome');
+  approx(res.federalTax, 44668, 0.5, '2026 federalTax');
+  // Social Security capped at $184,500 * 6.2% = $11,439
+  approx(res.socialSecurity, 184500 * 0.062, 0.01, '2026 SS cap');
+  // Medicare: 280,000 * 1.45% = 4,060 + (280,000 - 250,000) * 0.9% = 270 -> 4,330
+  approx(res.baseMedicare, 4060, 0.01, '2026 baseMedicare');
+  approx(res.additionalMedicare, 270, 0.01, '2026 additionalMedicare');
+  approx(res.totalTaxes, 44668 + 11439 + 4330, 0.5, '2026 totalTaxes');
+  approx(res.netTakeHome, 280000 - (44668 + 11439 + 4330), 0.5, '2026 netTakeHome');
+  assert.equal(res.marginalRate, 0.24);
+  console.log('✓ 2026 MFJ brackets, SS cap ($184.5k), & Add’l Medicare verified');
+}
+
+// 2. 2027 MFJ exact bracket test ($280,000 gross, standard deduction $33,200, SS cap $192,300)
+{
+  const res = calculateTaxes({ grossIncome: 280000, taxYear: 2027 });
+  const cfg = getTaxYearConfig(2027);
+  assert.equal(cfg.standardDeductionMfj, 33200);
+  assert.equal(cfg.ssWageBase, 192300);
+  // Taxable = 280,000 - 33,200 = 246,800
+  // 10%: 25,600 * 0.10 = 2,560
+  // 12%: (104,050 - 25,600) * 0.12 = 78,450 * 0.12 = 9,414 (cum 11,974)
+  // 22%: (218,250 - 104,050) * 0.22 = 114,200 * 0.22 = 25,124 (cum 37,098)
+  // 24%: (246,800 - 218,250) * 0.24 = 28,550 * 0.24 = 6,852 (total 43,950)
+  approx(res.federalTax, 43950, 0.5, '2027 federalTax');
+  approx(res.socialSecurity, 192300 * 0.062, 0.01, '2027 SS cap');
+  console.log('✓ 2027 MFJ brackets & SS cap ($192.3k) verified');
+}
+
+// 3. Multi-employer excess Social Security withholding notice
+{
+  const res = calculateTaxes({
+    grossIncome: 270000,
+    taxYear: 2026,
+    grossByEmployer: { oviedo: 90000, osceola: 90000, va: 90000 },
+  });
+  // Total withheld across 3 EINs = 270,000 * 6.2% = 16,740
+  // Single cap liability = 184,500 * 6.2% = 11,439
+  // Excess credit = 5,301
+  approx(res.excessSsCredit, 5301, 0.5, 'Multi-employer excess SS credit');
+  console.log('✓ Multi-employer excess Social Security credit verified ($5,301)');
+}
+
+// 4. Deductions: 401k (Fed only), HSA/Health (Fed + FICA), Roth (cash only)
+{
+  const base = calculateTaxes({ grossIncome: 260000, taxYear: 2026 });
+  const with401k = calculateTaxes({
+    grossIncome: 260000,
+    taxYear: 2026,
+    taxSettings: { preTax401k: 24500 },
+  });
+  // 401k does NOT lower FICA
+  approx(with401k.totalFica, base.totalFica, 0.01, '401k leaves FICA unchanged');
+  // 401k DOES lower federal tax by 24,500 * 24% (above $211,400 threshold? Wait: taxable was 227,800 -> 16,400@24% + 8,100@22%)
+  approx(base.federalTax - with401k.federalTax, 16400 * 0.24 + 8100 * 0.22, 0.5, '401k Fed tax savings');
+
+  const withHsa = calculateTaxes({
+    grossIncome: 260000,
+    taxYear: 2026,
+    taxSettings: { preTaxHsa: 8750 },
+  });
+  // HSA IS Section 125 -> lowers Medicare (1.45% + 0.9% over $250k!)
+  approx(base.totalMedicare - withHsa.totalMedicare, 8750 * 0.0235, 0.5, 'HSA lowers Medicare + Add’l');
+
+  const withRoth = calculateTaxes({
+    grossIncome: 260000,
+    taxYear: 2026,
+    taxSettings: { postTaxRoth: 10000 },
+  });
+  approx(withRoth.totalTaxes, base.totalTaxes, 0.01, 'Roth does not change taxes');
+  approx(base.netTakeHome - withRoth.netTakeHome, 10000, 0.01, 'Roth reduces cash take-home by $10k');
+  console.log('✓ Pre-tax 401(k), Section 125 HSA, and post-tax Roth mechanics verified');
+}
+
+// 5. Coupled Goal Solver: hitting $200,000 after taxes & inverse slider coupling
+{
+  const highVa = solveBalancerShifts({
+    targetNet: 200000,
+    counts: { oviedo: 20, osceola: 0, va: 40 },
+    balancerId: 'osceola',
+    facilities: DEFAULT_FACILITIES,
+    taxYear: 2026,
+    taxSettings: {},
+  });
+
+  const lowVa = solveBalancerShifts({
+    targetNet: 200000,
+    counts: { oviedo: 20, osceola: 0, va: 15 },
+    balancerId: 'osceola',
+    facilities: DEFAULT_FACILITIES,
+    taxYear: 2026,
+    taxSettings: {},
+  });
+
+  assert.ok(highVa.netAtCeil >= 200000, 'highVa plan must meet $200k net');
+  assert.ok(lowVa.netAtCeil >= 200000, 'lowVa plan must meet $200k net');
+  assert.ok(lowVa.ceil > highVa.ceil, 'Reducing VA shifts must increase Osceola balancer shifts');
+  console.log(`✓ Coupled solver: VA=40 → Osceola=${highVa.ceil} shifts (${highVa.netAtCeil.toFixed(0)} net); VA=15 → Osceola=${lowVa.ceil} shifts (${lowVa.netAtCeil.toFixed(0)} net)`);
+
+  // Solo comparison summary
+  for (const f of DEFAULT_FACILITIES) {
+    const solo = solveSoloFacilityShifts({
+      targetNet: 200000,
+      facilityId: f.id,
+      facilities: DEFAULT_FACILITIES,
+      taxYear: 2026,
+      taxSettings: {},
+    });
+    assert.ok(solo.netAtCeil >= 200000);
+    console.log(`  Solo 100% ${f.shortName}: ${solo.ceil} shifts (${solo.ceil * f.shiftHours} hrs) → $${Math.round(solo.netAtCeil).toLocaleString()} net`);
+  }
+}
+
+console.log('\nAll tests passed!');
