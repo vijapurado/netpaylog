@@ -535,23 +535,30 @@ export function calculateW4Plan({
 }) {
   const t = taxResult;
   const hcaGrossSafe = clampNonNeg(hcaGross);
-  const vaGrossSafe = clampNonNeg(vaShiftGross) + clampNonNeg(extraVaW2);
+  const vaEmpGrossSafe = clampNonNeg(extraVaW2); // Regular VA W-2 through Feb 20
+  const vaFeeGrossSafe = clampNonNeg(vaShiftGross); // VA Fee Basis W-2 after Feb 20
   const shelbyGrossSafe = clampNonNeg(t.spouseGross);
-  const totalPrimaryGross = hcaGrossSafe + vaGrossSafe;
+  const totalPrimaryGross = hcaGrossSafe + vaEmpGrossSafe + vaFeeGrossSafe;
+  const vaFeeSeparateEin = w4.vaFeeSeparateEin !== false;
 
-  // Assign your primary pre-tax deductions to HCA first (ongoing primary job), spillover to VA if needed
+  // Assign primary pre-tax deductions to HCA first (ongoing primary job), spillover to regular VA, then Fee Basis
   const hcaPreTax = Math.min(hcaGrossSafe, clampNonNeg(t.primaryPreTaxTotal));
-  const vaPreTax = Math.min(vaGrossSafe, Math.max(0, clampNonNeg(t.primaryPreTaxTotal) - hcaPreTax));
+  const remAfterHca = Math.max(0, clampNonNeg(t.primaryPreTaxTotal) - hcaPreTax);
+  const vaEmpPreTax = Math.min(vaEmpGrossSafe, remAfterHca);
+  const vaFeePreTax = Math.min(vaFeeGrossSafe, Math.max(0, remAfterHca - vaEmpPreTax));
   const shelbyPreTax = Math.min(shelbyGrossSafe, clampNonNeg(t.spousePreTax));
 
   const hcaTaxable = Math.max(0, hcaGrossSafe - hcaPreTax);
-  const vaTaxable = Math.max(0, vaGrossSafe - vaPreTax);
+  const vaEmpTaxable = Math.max(0, vaEmpGrossSafe - vaEmpPreTax);
+  const vaFeeTaxable = Math.max(0, vaFeeGrossSafe - vaFeePreTax);
   const shelbyTaxable = Math.max(0, shelbyGrossSafe - shelbyPreTax);
 
   const hcaPayFreq = Math.max(1, Number(w4.hcaPayFreq) || 26);
   const hcaRemaining = Math.max(1, Math.min(52, Math.round(Number(w4.hcaRemainingPaychecks) || hcaPayFreq)));
-  const vaPayFreq = Math.max(1, Number(w4.vaPayFreq) || 26);
-  const vaPaychecks = Math.max(1, Math.min(vaPayFreq, Number(w4.vaPaychecks) || 4));
+  const vaEmpPayFreq = Math.max(1, Number(w4.vaEmpPayFreq) || 26);
+  const vaEmpPaychecks = Math.max(1, Math.min(vaEmpPayFreq, Number(w4.vaEmpPaychecks) || 4));
+  const vaFeePayFreq = Math.max(1, Number(w4.vaPayFreq) || 26);
+  const vaFeePaychecks = Math.max(1, Math.min(vaFeePayFreq, Number(w4.vaPaychecks) || 20));
   const shelbyPayFreq = Math.max(1, Number(w4.shelbyPayFreq) || 26);
 
   const hcaAutoWithheld = estimatePayrollFedWithholding({
@@ -561,11 +568,18 @@ export function calculateW4Plan({
     paychecks: hcaPayFreq,
     taxYear,
   });
-  const vaAutoWithheld = estimatePayrollFedWithholding({
-    taxableWages: vaTaxable,
+  const vaEmpAutoWithheld = estimatePayrollFedWithholding({
+    taxableWages: vaEmpTaxable,
+    filing: w4.vaEmpFiling || 'mfj',
+    payFreq: vaEmpPayFreq,
+    paychecks: vaEmpPaychecks,
+    taxYear,
+  });
+  const vaFeeAutoWithheld = estimatePayrollFedWithholding({
+    taxableWages: vaFeeTaxable,
     filing: w4.vaFiling || 'mfj',
-    payFreq: vaPayFreq,
-    paychecks: vaPaychecks,
+    payFreq: vaFeePayFreq,
+    paychecks: vaFeePaychecks,
     taxYear,
   });
   const shelbyAutoWithheld = estimatePayrollFedWithholding({
@@ -577,29 +591,32 @@ export function calculateW4Plan({
   });
 
   const hcaOverride = parseOptionalMoney(w4.hcaWithheldOverride);
-  const vaOverride = parseOptionalMoney(w4.vaWithheldOverride);
+  const vaEmpOverride = parseOptionalMoney(w4.vaEmpWithheldOverride);
+  const vaFeeOverride = parseOptionalMoney(w4.vaWithheldOverride);
   const shelbyOverride = parseOptionalMoney(w4.shelbyWithheldOverride);
 
   const hcaWithheld = hcaOverride !== null ? hcaOverride : hcaAutoWithheld;
-  const vaWithheld = vaOverride !== null ? vaOverride : vaAutoWithheld;
+  const vaEmpWithheld = vaEmpOverride !== null ? vaEmpOverride : vaEmpAutoWithheld;
+  const vaFeeWithheld = vaFeeOverride !== null ? vaFeeOverride : vaFeeAutoWithheld;
   const shelbyWithheld = shelbyOverride !== null ? shelbyOverride : shelbyAutoWithheld;
 
-  // Each employer only auto-withholds 0.9% Additional Medicare above $200,000 individually
+  // Each distinct employer EIN only auto-withholds 0.9% Additional Medicare above $200,000 individually
   const ficaRatio = totalPrimaryGross > 0 ? t.primaryFicaWages / totalPrimaryGross : 1;
   const empAddlMedWithheld = (ficaWages) => Math.max(0, ficaWages - 200000) * 0.009;
+  const vaAddlMed = vaFeeSeparateEin
+    ? empAddlMedWithheld(vaEmpGrossSafe * ficaRatio) + empAddlMedWithheld(vaFeeGrossSafe * ficaRatio)
+    : empAddlMedWithheld((vaEmpGrossSafe + vaFeeGrossSafe) * ficaRatio);
   const estAddlMedWithheld =
-    empAddlMedWithheld(hcaGrossSafe * ficaRatio) +
-    empAddlMedWithheld(vaGrossSafe * ficaRatio) +
-    empAddlMedWithheld(shelbyGrossSafe);
+    empAddlMedWithheld(hcaGrossSafe * ficaRatio) + vaAddlMed + empAddlMedWithheld(shelbyGrossSafe);
   const addlMedicareShortfall = Math.max(0, t.additionalMedicare - estAddlMedWithheld);
 
-  const totalW2Gross = hcaGrossSafe + vaGrossSafe + shelbyGrossSafe;
-  const totalPreTax = hcaPreTax + vaPreTax + shelbyPreTax;
-  const totalW2Taxable = hcaTaxable + vaTaxable + shelbyTaxable;
+  const totalW2Gross = hcaGrossSafe + vaEmpGrossSafe + vaFeeGrossSafe + shelbyGrossSafe;
+  const totalPreTax = hcaPreTax + vaEmpPreTax + vaFeePreTax + shelbyPreTax;
+  const totalW2Taxable = hcaTaxable + vaEmpTaxable + vaFeeTaxable + shelbyTaxable;
   const nonW2Income = t.otherIncome + t.totalDividends;
 
   const totalJointFedNeeded = t.federalTax + t.niitTax + addlMedicareShortfall;
-  const totalFedWithheld = hcaWithheld + vaWithheld + shelbyWithheld;
+  const totalFedWithheld = hcaWithheld + vaEmpWithheld + vaFeeWithheld + shelbyWithheld;
   const annualGap = totalJointFedNeeded - totalFedWithheld;
   const extraPerHcaPaycheckExact = annualGap > 0 ? annualGap / hcaRemaining : 0;
   const extraPerHcaPaycheck = annualGap > 0 ? Math.ceil(extraPerHcaPaycheckExact) : 0;
@@ -615,17 +632,28 @@ export function calculateW4Plan({
       override: hcaOverride,
       withheld: hcaWithheld,
     },
+    vaEmp: {
+      gross: vaEmpGrossSafe,
+      preTax: vaEmpPreTax,
+      taxable: vaEmpTaxable,
+      payFreq: vaEmpPayFreq,
+      paychecks: vaEmpPaychecks,
+      autoWithheld: vaEmpAutoWithheld,
+      override: vaEmpOverride,
+      withheld: vaEmpWithheld,
+    },
     va: {
-      shiftGross: clampNonNeg(vaShiftGross),
-      extraGross: clampNonNeg(extraVaW2),
-      gross: vaGrossSafe,
-      preTax: vaPreTax,
-      taxable: vaTaxable,
-      payFreq: vaPayFreq,
-      paychecks: vaPaychecks,
-      autoWithheld: vaAutoWithheld,
-      override: vaOverride,
-      withheld: vaWithheld,
+      shiftGross: vaFeeGrossSafe,
+      extraGross: vaEmpGrossSafe,
+      gross: vaFeeGrossSafe,
+      preTax: vaFeePreTax,
+      taxable: vaFeeTaxable,
+      payFreq: vaFeePayFreq,
+      paychecks: vaFeePaychecks,
+      autoWithheld: vaFeeAutoWithheld,
+      override: vaFeeOverride,
+      withheld: vaFeeWithheld,
+      separateEin: vaFeeSeparateEin,
     },
     shelby: {
       gross: shelbyGrossSafe,
@@ -636,6 +664,7 @@ export function calculateW4Plan({
       override: shelbyOverride,
       withheld: shelbyWithheld,
     },
+    vaFeeSeparateEin,
     totalW2Gross,
     totalPreTax,
     totalW2Taxable,

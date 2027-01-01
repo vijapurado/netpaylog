@@ -194,7 +194,8 @@ function computeLoggedStats() {
   }
   const extraVa = Math.max(0, Number(state.settings.tax.extraVaW2) || 0);
   if (extraVa > 0) {
-    employerGrossAll.va = (employerGrossAll.va || 0) + extraVa;
+    const vaEmpKey = state.settings.w4?.vaFeeSeparateEin !== false ? 'va_emp' : 'va';
+    employerGrossAll[vaEmpKey] = (employerGrossAll[vaEmpKey] || 0) + extraVa;
   }
 
   const taxAll = calculateTaxes({
@@ -292,7 +293,8 @@ function computeGoalSnapshot(logged) {
   const grossByEmp = computeEmployerMap(totalCountsCombined, facilities, combineSameEin);
   const extraVa = Math.max(0, Number(state.settings.tax.extraVaW2) || 0);
   if (extraVa > 0) {
-    grossByEmp.va = (grossByEmp.va || 0) + extraVa;
+    const vaEmpKey = state.settings.w4?.vaFeeSeparateEin !== false ? 'va_emp' : 'va';
+    grossByEmp[vaEmpKey] = (grossByEmp[vaEmpKey] || 0) + extraVa;
   }
   const taxPlan = calculateTaxes({
     grossIncome: planGross,
@@ -1824,7 +1826,10 @@ function renderW4SummaryInner(plan, t, goalSnap) {
   const targetNet = Number(state.settings.goal.targetNet) || 200000;
   const isUnder = plan.annualGap > 1;
   const hasOverrides =
-    plan.hca.override !== null || plan.va.override !== null || plan.shelby.override !== null;
+    plan.hca.override !== null ||
+    plan.vaEmp.override !== null ||
+    plan.va.override !== null ||
+    plan.shelby.override !== null;
   const hcaFreqWord = payFreqLabel(plan.hca.payFreq);
 
   const srcBadge = (obj) =>
@@ -1863,7 +1868,7 @@ function renderW4SummaryInner(plan, t, goalSnap) {
 
     <div class="ledger-rows">
       <div class="ledger-row">
-        <span class="ledger-label">Total W-2 Gross Income<span class="ledger-sub">HCA ${usd(plan.hca.gross)} · VA ${usd(plan.va.gross)} · Shelby ${usd(plan.shelby.gross)}</span></span>
+        <span class="ledger-label">Total W-2 Gross Income<span class="ledger-sub">HCA ${usd(plan.hca.gross)} · VA Reg. ${usd(plan.vaEmp.gross)} · VA Fee ${usd(plan.va.gross)} · Shelby ${usd(plan.shelby.gross)}</span></span>
         <span class="ledger-val">${usd(plan.totalW2Gross)}</span>
       </div>
       ${
@@ -1877,7 +1882,7 @@ function renderW4SummaryInner(plan, t, goalSnap) {
       ${
         plan.totalPreTax > 0
           ? `<div class="ledger-row">
-               <span class="ledger-label">− Pre-Tax W-2 Deductions<span class="ledger-sub">Yours ${usd(plan.hca.preTax + plan.va.preTax)} · Shelby ${usd(plan.shelby.preTax)}</span></span>
+               <span class="ledger-label">− Pre-Tax W-2 Deductions<span class="ledger-sub">Yours ${usd(plan.hca.preTax + plan.vaEmp.preTax + plan.va.preTax)} · Shelby ${usd(plan.shelby.preTax)}</span></span>
                <span class="ledger-val">−${usd(plan.totalPreTax)}</span>
              </div>`
           : ''
@@ -1911,7 +1916,11 @@ function renderW4SummaryInner(plan, t, goalSnap) {
         <span class="ledger-val">−${usd(plan.hca.withheld)}</span>
       </div>
       <div class="ledger-row">
-        <span class="ledger-label">− VA Withheld ${srcBadge(plan.va)}</span>
+        <span class="ledger-label">− VA Regular (to Feb 20) ${srcBadge(plan.vaEmp)}</span>
+        <span class="ledger-val">−${usd(plan.vaEmp.withheld)}</span>
+      </div>
+      <div class="ledger-row">
+        <span class="ledger-label">− VA Fee Basis Withheld ${srcBadge(plan.va)}</span>
         <span class="ledger-val">−${usd(plan.va.withheld)}</span>
       </div>
       <div class="ledger-row">
@@ -1962,7 +1971,7 @@ function renderW4Tab(logged, goalSnap) {
     <div class="page-head">
       <div>
         <h1 class="page-title">${state.taxYear} Total W-2 &amp; Form W-4 Planner</h1>
-        <p class="page-subtitle">Combine HCA, VA Fee Basis (through resignation), and Shelby’s W-2 to calculate the exact extra federal withholding to put on your HCA Form W-4, Step 4(c).</p>
+        <p class="page-subtitle">Combine HCA, regular VA (through Feb 20), VA Fee Basis (after Feb 20), and Shelby’s W-2 to calculate the exact extra federal withholding to put on your HCA Form W-4, Step 4(c).</p>
       </div>
       <div class="head-actions">
         <div class="segmented" role="group" aria-label="W-2 income source">
@@ -1986,7 +1995,7 @@ function renderW4Tab(logged, goalSnap) {
       <div class="kpi-card">
         <div class="kpi-label">Est. / Actual Withheld</div>
         <div class="kpi-value tabular" id="w4-kpi-withheld">${usd(plan.totalFedWithheld)}</div>
-        <div class="kpi-sub">HCA + VA + Shelby</div>
+        <div class="kpi-sub">HCA + VA Reg. + VA Fee + Shelby</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Put on HCA W-4 Step 4(c)</div>
@@ -2034,26 +2043,55 @@ function renderW4Tab(logged, goalSnap) {
           </div>
         </section>
 
-        <!-- VA W-2 -->
+        <!-- VA W-2 #1: Regular Employment (through Feb 20) -->
         <section class="surface card-pad">
           <div class="card-title-row" style="margin-bottom:10px;">
             <div>
-              <h2 class="card-title" style="margin-bottom:2px;">2. VA Fee Basis W-2</h2>
-              <p class="card-desc">Part-year W-2 through resignation (e.g. Feb 20), plus any final payout or accrued leave W-2 pay.</p>
+              <h2 class="card-title" style="margin-bottom:2px;">2. VA Regular Employee W-2 (through Feb 20)</h2>
+              <p class="card-desc">Salaried/regular VA W-2 wages before resigning on Feb 20, plus any final accrued leave payout.</p>
             </div>
-            <span class="pill-pending">Part-Year W-2</span>
+            <span class="pill-pending">Ends Feb 20</span>
           </div>
           <div class="form-grid">
             <div class="field">
-              <label>VA Shift Gross <span class="field-hint">${isPlan ? 'Goal Plan' : 'Logged'}</span></label>
-              <div class="input-money"><span class="prefix">$</span><input type="text" class="input tabular" id="w4-va-shift-disp" value="${Math.round(plan.va.shiftGross).toLocaleString()}" disabled /></div>
-            </div>
-            <div class="field">
-              <label for="w4-va-extra" title="Use for any additional VA W-2 earnings not logged as shifts (e.g. final pay, salaried pay before resigning Feb 20, or accrued leave payout). Counted in all tax totals and excess SS calculation.">Other VA W-2 / Final Payout <span class="field-hint">Optional</span></label>
+              <label for="w4-va-extra" title="Gross W-2 wages from your regular VA employment through Feb 20 plus any final leave payout. Included in all tax totals and excess SS calculation.">Gross W-2 (incl. Final Payout)</label>
               <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-va-extra" class="input tabular" min="0" step="250" data-w4-tax-field="extraVaW2" value="${tax.extraVaW2 || 0}" /></div>
             </div>
             <div class="field">
-              <label for="w4-va-filing">VA W-4 Setting</label>
+              <label for="w4-va-emp-filing">VA Regular W-4 Setting</label>
+              <select id="w4-va-emp-filing" class="select" data-w4-field="vaEmpFiling">${filingOptions(w4.vaEmpFiling)}</select>
+            </div>
+            <div class="field">
+              <label for="w4-va-emp-freq">Pay Frequency</label>
+              <select id="w4-va-emp-freq" class="select" data-w4-field="vaEmpPayFreq">${freqOptions(w4.vaEmpPayFreq)}</select>
+            </div>
+            <div class="field">
+              <label for="w4-va-emp-checks">Paychecks Received <span class="field-hint">e.g. 4 through Feb 20</span></label>
+              <input type="number" id="w4-va-emp-checks" class="input tabular" min="1" max="52" step="1" data-w4-field="vaEmpPaychecks" value="${plan.vaEmp.paychecks}" />
+            </div>
+            <div class="field full">
+              <label for="w4-va-emp-ovr">VA Regular Box 2 Withheld Override <span class="field-hint">Paystub / W-2 ($) — optional</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-va-emp-ovr" class="input tabular" min="0" step="100" data-w4-override="vaEmpWithheldOverride" placeholder="Auto: ${Math.round(plan.vaEmp.autoWithheld).toLocaleString()}" value="${plan.vaEmp.override !== null ? plan.vaEmp.override : ''}" /></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VA W-2 #2: Fee Basis (after Feb 20) -->
+        <section class="surface card-pad">
+          <div class="card-title-row" style="margin-bottom:10px;">
+            <div>
+              <h2 class="card-title" style="margin-bottom:2px;">3. VA Fee Basis W-2 (after Feb 20)</h2>
+              <p class="card-desc">Shifts logged or planned after returning as Fee Basis (may issue a separate W-2 EIN).</p>
+            </div>
+            <span class="pill-pending">Starts after Feb 20</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>VA Fee Basis Shift Gross <span class="field-hint">${isPlan ? 'Goal Plan' : 'Logged'}</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="text" class="input tabular" id="w4-va-shift-disp" value="${Math.round(plan.va.shiftGross).toLocaleString()}" disabled /></div>
+            </div>
+            <div class="field">
+              <label for="w4-va-filing">VA Fee Basis W-4 Setting</label>
               <select id="w4-va-filing" class="select" data-w4-field="vaFiling">${filingOptions(w4.vaFiling)}</select>
             </div>
             <div class="field">
@@ -2061,12 +2099,18 @@ function renderW4Tab(logged, goalSnap) {
               <select id="w4-va-freq" class="select" data-w4-field="vaPayFreq">${freqOptions(w4.vaPayFreq)}</select>
             </div>
             <div class="field">
-              <label for="w4-va-checks">VA Paychecks Received <span class="field-hint">e.g. 4 through Feb 20</span></label>
+              <label for="w4-va-checks">Fee Basis Paychecks <span class="field-hint">Rest of year (e.g. 20)</span></label>
               <input type="number" id="w4-va-checks" class="input tabular" min="1" max="52" step="1" data-w4-field="vaPaychecks" value="${plan.va.paychecks}" />
             </div>
-            <div class="field">
-              <label for="w4-va-ovr">VA Box 2 Withheld Override <span class="field-hint">Paystub / W-2 ($)</span></label>
+            <div class="field full">
+              <label for="w4-va-ovr">VA Fee Basis Box 2 Withheld Override <span class="field-hint">Paystub / W-2 ($) — optional</span></label>
               <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-va-ovr" class="input tabular" min="0" step="100" data-w4-override="vaWithheldOverride" placeholder="Auto: ${Math.round(plan.va.autoWithheld).toLocaleString()}" value="${plan.va.override !== null ? plan.va.override : ''}" /></div>
+            </div>
+            <div class="field full">
+              <label class="check-row">
+                <input type="checkbox" id="chk-va-fee-separate-ein" ${plan.vaFeeSeparateEin ? 'checked' : ''} />
+                <span>Treat VA Fee Basis as a <strong>separate W-2 EIN</strong> from regular VA employment (affects excess Social Security &amp; Add’l Medicare estimates)</span>
+              </label>
             </div>
           </div>
         </section>
@@ -2075,7 +2119,7 @@ function renderW4Tab(logged, goalSnap) {
         <section class="surface card-pad">
           <div class="card-title-row" style="margin-bottom:10px;">
             <div>
-              <h2 class="card-title" style="margin-bottom:2px;">3. ${esc(w4.shelbyLabel || 'Shelby (Spouse)')} W-2</h2>
+              <h2 class="card-title" style="margin-bottom:2px;">4. ${esc(w4.shelbyLabel || 'Shelby (Spouse)')} W-2</h2>
               <p class="card-desc">Synced directly with Spouse Gross &amp; Pre-Tax Deductions on Tax &amp; Deductions.</p>
             </div>
             <span class="pill-ok">Spouse W-2</span>
@@ -2108,7 +2152,7 @@ function renderW4Tab(logged, goalSnap) {
         <section class="surface card-pad">
           <div class="card-title-row" style="margin-bottom:8px;">
             <div>
-              <h2 class="card-title" style="margin-bottom:2px;">4. Non-W-2 Income, Deductions &amp; Credits</h2>
+              <h2 class="card-title" style="margin-bottom:2px;">5. Non-W-2 Income, Deductions &amp; Credits</h2>
               <p class="card-desc">Included automatically in your joint tax total above (no payroll withholding).</p>
             </div>
             <button type="button" class="btn btn-sm" data-jump-tab="taxes">Edit in Tax &amp; Deductions</button>
@@ -3036,6 +3080,7 @@ function bindEvents(logged, goalSnap) {
     document.getElementById('btn-clear-w4-overrides')?.addEventListener('click', () => {
       state.settings.w4 = state.settings.w4 || {};
       state.settings.w4.hcaWithheldOverride = null;
+      state.settings.w4.vaEmpWithheldOverride = null;
       state.settings.w4.vaWithheldOverride = null;
       state.settings.w4.shelbyWithheldOverride = null;
       scheduleSaveSettings();
@@ -3078,6 +3123,8 @@ function bindEvents(logged, goalSnap) {
     }
     const hcaOvr = document.getElementById('w4-hca-ovr');
     if (hcaOvr) hcaOvr.placeholder = `Auto: ${Math.round(plan.hca.autoWithheld).toLocaleString()}`;
+    const vaEmpOvr = document.getElementById('w4-va-emp-ovr');
+    if (vaEmpOvr) vaEmpOvr.placeholder = `Auto: ${Math.round(plan.vaEmp.autoWithheld).toLocaleString()}`;
     const vaOvr = document.getElementById('w4-va-ovr');
     if (vaOvr) vaOvr.placeholder = `Auto: ${Math.round(plan.va.autoWithheld).toLocaleString()}`;
     const shelbyOvr = document.getElementById('w4-shelby-ovr');
@@ -3132,6 +3179,18 @@ function bindEvents(logged, goalSnap) {
       scheduleSaveSettings();
       syncW4UI();
     });
+  });
+
+  document.getElementById('chk-va-fee-separate-ein')?.addEventListener('change', (e) => {
+    state.settings.w4 = state.settings.w4 || {};
+    state.settings.w4.vaFeeSeparateEin = e.target.checked;
+    scheduleSaveSettings();
+    toast(
+      e.target.checked
+        ? 'VA Fee Basis counted as separate W-2 EIN'
+        : 'VA Regular & Fee Basis combined under 1 W-2 EIN'
+    );
+    syncW4UI();
   });
 
   document.querySelectorAll('[data-fac-name]').forEach((inp) => {

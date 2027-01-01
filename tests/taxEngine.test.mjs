@@ -356,13 +356,45 @@ console.log('Running NetPayLog tax engine & goal solver tests...\n');
     hcaGross: 190000,
     vaShiftGross: 15000,
     extraVaW2: 15000,
-    w4: { vaWithheldOverride: 5000, shelbyWithheldOverride: 20000, hcaRemainingPaychecks: 20 },
+    w4: {
+      vaEmpWithheldOverride: 3000,
+      vaWithheldOverride: 2000,
+      shelbyWithheldOverride: 20000,
+      hcaRemainingPaychecks: 20,
+    },
     taxYear: 2027,
   });
-  approx(overridden.va.withheld, 5000, 0.01, 'VA Box 2 override applied');
+  approx(overridden.vaEmp.withheld, 3000, 0.01, 'VA Regular Box 2 override applied');
+  approx(overridden.va.withheld, 2000, 0.01, 'VA Fee Basis Box 2 override applied');
   approx(overridden.shelby.withheld, 20000, 0.01, 'Shelby Box 2 override applied');
   assert.equal(overridden.extraPerHcaPaycheck, overridden.annualGap > 0 ? Math.ceil(overridden.annualGap / 20) : 0);
-  console.log('✓ Total W-2 & Form W-4 Step 4(c) planner (Pub 15-T, part-year VA, Add’l Med gap & overrides) verified');
+
+  // vaFeeSeparateEin: combined VA > $200k triggers employer Add'l Medicare withholding only when same EIN
+  const highVaTax = calculateTaxes({
+    grossIncome: 120000,
+    taxYear: 2027,
+    taxSettings: { extraVaW2: 120000, spouseGrossW2: 60000 },
+  });
+  const vaSeparate = calculateW4Plan({
+    taxResult: highVaTax,
+    hcaGross: 0,
+    vaShiftGross: 120000,
+    extraVaW2: 120000,
+    w4: { vaFeeSeparateEin: true },
+    taxYear: 2027,
+  });
+  const vaCombined = calculateW4Plan({
+    taxResult: highVaTax,
+    hcaGross: 0,
+    vaShiftGross: 120000,
+    extraVaW2: 120000,
+    w4: { vaFeeSeparateEin: false },
+    taxYear: 2027,
+  });
+  approx(vaSeparate.estAddlMedWithheld, 0, 0.01, 'Separate VA EINs each under $200k withhold $0 Add’l Med');
+  approx(vaCombined.estAddlMedWithheld, 40000 * 0.009, 0.01, 'Combined VA EIN ($240k) withholds 0.9% on $40k');
+  assert.ok(vaSeparate.addlMedicareShortfall > vaCombined.addlMedicareShortfall);
+  console.log('✓ Total W-2 & Form W-4 Step 4(c) planner (4 W-2s, separate VA EINs, Pub 15-T, Add’l Med gap & overrides) verified');
 }
 
 console.log('\nAll tests passed!');

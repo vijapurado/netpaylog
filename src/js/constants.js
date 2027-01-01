@@ -69,10 +69,17 @@ export const DEFAULT_W4_SETTINGS = {
   hcaPayFreq: 26, // 26 biweekly | 24 semi-monthly | 12 monthly | 52 weekly
   hcaRemainingPaychecks: 26,
   hcaWithheldOverride: null, // Optional exact/projected Box 2 ($)
+  // VA W-2 #1: Regular W-2 employment through resignation (~Feb 20)
+  vaEmpFiling: 'mfj',
+  vaEmpPayFreq: 26,
+  vaEmpPaychecks: 4, // ~Jan 1 – Feb 20 biweekly
+  vaEmpWithheldOverride: null,
+  // VA W-2 #2: Fee Basis W-2 after resigning and returning
   vaFiling: 'mfj',
   vaPayFreq: 26,
-  vaPaychecks: 4, // Part-year default (~Jan 1 – Feb 20 biweekly)
+  vaPaychecks: 20, // Post-Feb 20 part-year Fee Basis estimate
   vaWithheldOverride: null,
+  vaFeeSeparateEin: true, // Treat Fee Basis as a separate W-2 EIN from regular VA employment
   shelbyFiling: 'mfj',
   shelbyPayFreq: 26,
   shelbyWithheldOverride: null,
