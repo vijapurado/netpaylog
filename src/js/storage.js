@@ -167,6 +167,7 @@ export class DataClient {
         },
         lockedIds: Array.isArray(saved.goal?.lockedIds) ? saved.goal.lockedIds : [],
       },
+      w4: { ...defaults.w4, ...(saved.w4 || {}) },
     };
   }
 

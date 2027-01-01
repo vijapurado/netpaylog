@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
-import { calculateTaxes, getTaxYearConfig } from '../src/js/taxEngine.js';
+import {
+  calculateTaxes,
+  calculateW4Plan,
+  estimatePayrollFedWithholding,
+  getTaxYearConfig,
+} from '../src/js/taxEngine.js';
 import { solveBalancerShifts, solveSoloFacilityShifts } from '../src/js/goalSolver.js';
 import { DEFAULT_FACILITIES } from '../src/js/constants.js';
 
@@ -280,6 +285,84 @@ console.log('Running NetPayLog tax engine & goal solver tests...\n');
   });
   assert.ok(goalWithPartialCash.exact < goalWithFullDrip40k.exact, 'Living off 50% of dividends must reduce shifts needed');
   console.log('✓ Brokerage dividends (0%/15%/20% stacking, non-qual ordinary, 3.8% NIIT, partial DRIP & goal solver) verified');
+}
+
+// 9. Total W-2 & Form W-4 Step 4(c) planner (Pub 15-T annualization, part-year VA, Shelby, Add'l Medicare shortfall)
+{
+  // Full-year MFJ Pub 15-T matches exact MFJ bracket calculation
+  const fullMfj = estimatePayrollFedWithholding({
+    taxableWages: 280000,
+    filing: 'mfj',
+    payFreq: 26,
+    taxYear: 2026,
+  });
+  approx(fullMfj, 44668, 0.5, '2026 full-year MFJ Pub 15-T matches brackets');
+
+  // Part-year VA: $40,000 over 4 biweekly paychecks ($10k/check => $260k annualized!)
+  const partYearVa = estimatePayrollFedWithholding({
+    taxableWages: 40000,
+    filing: 'mfj',
+    payFreq: 26,
+    paychecks: 4,
+    taxYear: 2026,
+  });
+  const ann260 = estimatePayrollFedWithholding({
+    taxableWages: 260000,
+    filing: 'mfj',
+    payFreq: 26,
+    taxYear: 2026,
+  });
+  approx(partYearVa, (ann260 / 26) * 4, 0.5, 'Part-year VA annualizes per paycheck');
+
+  // Multi-W-2 plan: HCA $190k + VA shifts $15k + extraVaW2 $15k + Shelby $120k (none > $200k individually!)
+  const taxRes = calculateTaxes({
+    grossIncome: 205000,
+    taxYear: 2027,
+    taxSettings: {
+      spouseGrossW2: 120000,
+      extraVaW2: 15000,
+      qualifiedDividends: 20000,
+      preTax401k: 25500,
+    },
+    grossByEmployer: { fser_shared: 190000, va: 30000 },
+  });
+  assert.equal(taxRes.primaryGross, 220000, 'primaryGross includes extraVaW2');
+  const w4Plan = calculateW4Plan({
+    taxResult: taxRes,
+    hcaGross: 190000,
+    vaShiftGross: 15000,
+    extraVaW2: 15000,
+    w4: {
+      hcaFiling: 'mfj',
+      hcaPayFreq: 26,
+      hcaRemainingPaychecks: 26,
+      vaFiling: 'mfj',
+      vaPayFreq: 26,
+      vaPaychecks: 4,
+      shelbyFiling: 'mfj',
+      shelbyPayFreq: 26,
+    },
+    taxYear: 2027,
+  });
+  approx(w4Plan.totalW2Gross, 340000, 0.01, 'Total W-2 gross combines HCA + VA + extraVaW2 + Shelby');
+  // Combined Medicare wages = 220k + 120k = 340k -> Add'l Med tax = (340k - 250k) * 0.9% = $810; no single W-2 > $200k!
+  approx(w4Plan.addlMedicareShortfall, 810, 0.5, 'Add’l Medicare shortfall when no single W-2 exceeds $200k');
+  assert.ok(w4Plan.annualGap > 0, 'Combined MFJ W-2s with default MFJ W-4s must detect under-withholding');
+  assert.equal(w4Plan.extraPerHcaPaycheck, Math.ceil(w4Plan.annualGap / 26), 'Step 4(c) rounded up per HCA check');
+
+  // Custom Box 2 override replaces auto estimate
+  const overridden = calculateW4Plan({
+    taxResult: taxRes,
+    hcaGross: 190000,
+    vaShiftGross: 15000,
+    extraVaW2: 15000,
+    w4: { vaWithheldOverride: 5000, shelbyWithheldOverride: 20000, hcaRemainingPaychecks: 20 },
+    taxYear: 2027,
+  });
+  approx(overridden.va.withheld, 5000, 0.01, 'VA Box 2 override applied');
+  approx(overridden.shelby.withheld, 20000, 0.01, 'Shelby Box 2 override applied');
+  assert.equal(overridden.extraPerHcaPaycheck, overridden.annualGap > 0 ? Math.ceil(overridden.annualGap / 20) : 0);
+  console.log('✓ Total W-2 & Form W-4 Step 4(c) planner (Pub 15-T, part-year VA, Add’l Med gap & overrides) verified');
 }
 
 console.log('\nAll tests passed!');

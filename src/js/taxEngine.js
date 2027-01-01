@@ -255,7 +255,8 @@ export function calculateTaxes({
 }) {
   const cfg = getTaxYearConfig(taxYear);
 
-  const primaryGross = clampNonNeg(grossIncome);
+  const extraVaW2 = clampNonNeg(taxSettings.extraVaW2);
+  const primaryGross = clampNonNeg(grossIncome) + extraVaW2;
   const spouseGross = clampNonNeg(taxSettings.spouseGrossW2);
   const spousePreTax = Math.min(spouseGross, clampNonNeg(taxSettings.spousePreTax));
   const otherIncome = clampNonNeg(taxSettings.otherHouseholdIncome);
@@ -442,6 +443,7 @@ export function calculateTaxes({
     socialSecurity: totalSocialSecurity,
     primarySocialSecurity,
     spouseSocialSecurity,
+    primaryFicaWages,
     primarySsCapped: primaryFicaWages >= cfg.ssWageBase,
     ssWageBase: cfg.ssWageBase,
     estimatedSsWithheldByEmployers,
@@ -459,8 +461,192 @@ export function calculateTaxes({
     effectiveFederalRate,
     effectiveTotalKeepRate,
     // Wealth kept includes retirement contributions + reinvested dividends
+    extraVaW2,
     retirementSavingsTotal: preTax401k + preTaxHsa + preTaxOther + postTaxRoth,
     totalKeepIncludingSavings:
       netTakeHome + preTax401k + preTaxHsa + preTaxOther + postTaxRoth + reinvestedDividends,
+  };
+}
+
+/**
+ * Estimates baseline federal income tax withholding for a single W-2 job using
+ * IRS Publication 15-T percentage-method annualization (no Step 4(c) extra withholding).
+ *
+ * When `filing === 'single'` (or W-4 Step 2(c) Multiple Jobs checkbox), Single brackets
+ * and standard deduction are half of the MFJ amounts (exact for 2026 & 2027 brackets through 35%).
+ *
+ * @param {object} params
+ * @param {number} params.taxableWages - Annual/YTD federal taxable W-2 wages (Box 1, after pre-tax deductions)
+ * @param {'mfj'|'single'} [params.filing='mfj'] - W-4 Step 1(c) filing status / Step 2(c) check
+ * @param {number} [params.payFreq=26] - Annual pay periods per year (26 biweekly, 24 semi-monthly, 12 monthly, 52 weekly)
+ * @param {number|null} [params.paychecks=null] - Paychecks actually received this year (defaults to payFreq; use e.g. 4 for part-year VA through Feb 20)
+ * @param {number} [params.taxYear=2026]
+ * @returns {number} Estimated annual/YTD federal income tax withheld ($)
+ */
+export function estimatePayrollFedWithholding({
+  taxableWages,
+  filing = 'mfj',
+  payFreq = 26,
+  paychecks = null,
+  taxYear = 2026,
+}) {
+  const wages = clampNonNeg(taxableWages);
+  if (wages <= 0) return 0;
+
+  const cfg = getTaxYearConfig(taxYear);
+  const freq = Math.max(1, Math.min(52, Number(payFreq) || 26));
+  const periods =
+    paychecks !== null && paychecks !== undefined && Number(paychecks) > 0
+      ? Math.min(freq, Number(paychecks))
+      : freq;
+
+  const annualizedWages = (wages / periods) * freq;
+  const isSingle = filing === 'single';
+  const stdDed = isSingle ? cfg.standardDeductionMfj / 2 : cfg.standardDeductionMfj;
+  const brackets = isSingle
+    ? cfg.bracketsMfj.map((b) => ({
+        rate: b.rate,
+        upTo: Number.isFinite(b.upTo) ? b.upTo / 2 : Infinity,
+      }))
+    : cfg.bracketsMfj;
+
+  const annualizedTaxable = Math.max(0, annualizedWages - stdDed);
+  const annualizedTax = computeFederalBrackets(annualizedTaxable, brackets).totalTax;
+  return (annualizedTax / freq) * periods;
+}
+
+function parseOptionalMoney(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Calculates total multi-W-2 household federal withholding gap and the recommended
+ * Form W-4 Step 4(c) extra withholding per HCA paycheck.
+ */
+export function calculateW4Plan({
+  taxResult,
+  hcaGross = 0,
+  vaShiftGross = 0,
+  extraVaW2 = 0,
+  w4 = {},
+  taxYear = 2026,
+}) {
+  const t = taxResult;
+  const hcaGrossSafe = clampNonNeg(hcaGross);
+  const vaGrossSafe = clampNonNeg(vaShiftGross) + clampNonNeg(extraVaW2);
+  const shelbyGrossSafe = clampNonNeg(t.spouseGross);
+  const totalPrimaryGross = hcaGrossSafe + vaGrossSafe;
+
+  // Assign your primary pre-tax deductions to HCA first (ongoing primary job), spillover to VA if needed
+  const hcaPreTax = Math.min(hcaGrossSafe, clampNonNeg(t.primaryPreTaxTotal));
+  const vaPreTax = Math.min(vaGrossSafe, Math.max(0, clampNonNeg(t.primaryPreTaxTotal) - hcaPreTax));
+  const shelbyPreTax = Math.min(shelbyGrossSafe, clampNonNeg(t.spousePreTax));
+
+  const hcaTaxable = Math.max(0, hcaGrossSafe - hcaPreTax);
+  const vaTaxable = Math.max(0, vaGrossSafe - vaPreTax);
+  const shelbyTaxable = Math.max(0, shelbyGrossSafe - shelbyPreTax);
+
+  const hcaPayFreq = Math.max(1, Number(w4.hcaPayFreq) || 26);
+  const hcaRemaining = Math.max(1, Math.min(52, Math.round(Number(w4.hcaRemainingPaychecks) || hcaPayFreq)));
+  const vaPayFreq = Math.max(1, Number(w4.vaPayFreq) || 26);
+  const vaPaychecks = Math.max(1, Math.min(vaPayFreq, Number(w4.vaPaychecks) || 4));
+  const shelbyPayFreq = Math.max(1, Number(w4.shelbyPayFreq) || 26);
+
+  const hcaAutoWithheld = estimatePayrollFedWithholding({
+    taxableWages: hcaTaxable,
+    filing: w4.hcaFiling || 'mfj',
+    payFreq: hcaPayFreq,
+    paychecks: hcaPayFreq,
+    taxYear,
+  });
+  const vaAutoWithheld = estimatePayrollFedWithholding({
+    taxableWages: vaTaxable,
+    filing: w4.vaFiling || 'mfj',
+    payFreq: vaPayFreq,
+    paychecks: vaPaychecks,
+    taxYear,
+  });
+  const shelbyAutoWithheld = estimatePayrollFedWithholding({
+    taxableWages: shelbyTaxable,
+    filing: w4.shelbyFiling || 'mfj',
+    payFreq: shelbyPayFreq,
+    paychecks: shelbyPayFreq,
+    taxYear,
+  });
+
+  const hcaOverride = parseOptionalMoney(w4.hcaWithheldOverride);
+  const vaOverride = parseOptionalMoney(w4.vaWithheldOverride);
+  const shelbyOverride = parseOptionalMoney(w4.shelbyWithheldOverride);
+
+  const hcaWithheld = hcaOverride !== null ? hcaOverride : hcaAutoWithheld;
+  const vaWithheld = vaOverride !== null ? vaOverride : vaAutoWithheld;
+  const shelbyWithheld = shelbyOverride !== null ? shelbyOverride : shelbyAutoWithheld;
+
+  // Each employer only auto-withholds 0.9% Additional Medicare above $200,000 individually
+  const ficaRatio = totalPrimaryGross > 0 ? t.primaryFicaWages / totalPrimaryGross : 1;
+  const empAddlMedWithheld = (ficaWages) => Math.max(0, ficaWages - 200000) * 0.009;
+  const estAddlMedWithheld =
+    empAddlMedWithheld(hcaGrossSafe * ficaRatio) +
+    empAddlMedWithheld(vaGrossSafe * ficaRatio) +
+    empAddlMedWithheld(shelbyGrossSafe);
+  const addlMedicareShortfall = Math.max(0, t.additionalMedicare - estAddlMedWithheld);
+
+  const totalW2Gross = hcaGrossSafe + vaGrossSafe + shelbyGrossSafe;
+  const totalPreTax = hcaPreTax + vaPreTax + shelbyPreTax;
+  const totalW2Taxable = hcaTaxable + vaTaxable + shelbyTaxable;
+  const nonW2Income = t.otherIncome + t.totalDividends;
+
+  const totalJointFedNeeded = t.federalTax + t.niitTax + addlMedicareShortfall;
+  const totalFedWithheld = hcaWithheld + vaWithheld + shelbyWithheld;
+  const annualGap = totalJointFedNeeded - totalFedWithheld;
+  const extraPerHcaPaycheckExact = annualGap > 0 ? annualGap / hcaRemaining : 0;
+  const extraPerHcaPaycheck = annualGap > 0 ? Math.ceil(extraPerHcaPaycheckExact) : 0;
+
+  return {
+    hca: {
+      gross: hcaGrossSafe,
+      preTax: hcaPreTax,
+      taxable: hcaTaxable,
+      payFreq: hcaPayFreq,
+      remainingPaychecks: hcaRemaining,
+      autoWithheld: hcaAutoWithheld,
+      override: hcaOverride,
+      withheld: hcaWithheld,
+    },
+    va: {
+      shiftGross: clampNonNeg(vaShiftGross),
+      extraGross: clampNonNeg(extraVaW2),
+      gross: vaGrossSafe,
+      preTax: vaPreTax,
+      taxable: vaTaxable,
+      payFreq: vaPayFreq,
+      paychecks: vaPaychecks,
+      autoWithheld: vaAutoWithheld,
+      override: vaOverride,
+      withheld: vaWithheld,
+    },
+    shelby: {
+      gross: shelbyGrossSafe,
+      preTax: shelbyPreTax,
+      taxable: shelbyTaxable,
+      payFreq: shelbyPayFreq,
+      autoWithheld: shelbyAutoWithheld,
+      override: shelbyOverride,
+      withheld: shelbyWithheld,
+    },
+    totalW2Gross,
+    totalPreTax,
+    totalW2Taxable,
+    nonW2Income,
+    estAddlMedWithheld,
+    addlMedicareShortfall,
+    totalJointFedNeeded,
+    totalFedWithheld,
+    annualGap,
+    extraPerHcaPaycheckExact,
+    extraPerHcaPaycheck,
+    excessSsCredit: t.excessSsCredit,
   };
 }

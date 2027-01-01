@@ -9,7 +9,7 @@
  */
 
 import { DataClient } from './storage.js';
-import { calculateTaxes, getTaxYearConfig } from './taxEngine.js';
+import { calculateTaxes, calculateW4Plan, getTaxYearConfig } from './taxEngine.js';
 import {
   solveBalancerShifts,
   solveSoloFacilityShifts,
@@ -192,6 +192,10 @@ function computeLoggedStats() {
         : f.employerGroup || f.id;
     employerGrossAll[key] = (employerGrossAll[key] || 0) + byFacility[f.id].totalGross;
   }
+  const extraVa = Math.max(0, Number(state.settings.tax.extraVaW2) || 0);
+  if (extraVa > 0) {
+    employerGrossAll.va = (employerGrossAll.va || 0) + extraVa;
+  }
 
   const taxAll = calculateTaxes({
     grossIncome: totalGross,
@@ -286,6 +290,10 @@ function computeGoalSnapshot(logged) {
 
   const planGross = sumShiftGross(planCounts, facilities, baseGross);
   const grossByEmp = computeEmployerMap(totalCountsCombined, facilities, combineSameEin);
+  const extraVa = Math.max(0, Number(state.settings.tax.extraVaW2) || 0);
+  if (extraVa > 0) {
+    grossByEmp.va = (grossByEmp.va || 0) + extraVa;
+  }
   const taxPlan = calculateTaxes({
     grossIncome: planGross,
     taxYear: state.taxYear,
@@ -591,6 +599,7 @@ function render() {
           <button type="button" class="nav-tab ${state.activeTab === 'shifts' ? 'active' : ''}" data-tab="shifts">Shift Log</button>
           <button type="button" class="nav-tab ${state.activeTab === 'calendar' ? 'active' : ''}" data-tab="calendar">Calendar</button>
           <button type="button" class="nav-tab ${state.activeTab === 'taxes' ? 'active' : ''}" data-tab="taxes">Tax &amp; Deductions</button>
+          <button type="button" class="nav-tab ${state.activeTab === 'w4' ? 'active' : ''}" data-tab="w4">W-2 &amp; W-4</button>
         </nav>
 
         <div class="topbar-right">
@@ -661,7 +670,9 @@ function render() {
             ? renderShiftsTab(logged)
             : state.activeTab === 'calendar'
               ? renderCalendarTab()
-              : renderTaxesTab(logged, goalSnap)
+              : state.activeTab === 'taxes'
+                ? renderTaxesTab(logged, goalSnap)
+                : renderW4Tab(logged, goalSnap)
       }
     </main>
 
@@ -1755,6 +1766,383 @@ function renderTaxesTab(logged, goalSnap) {
   `;
 }
 
+/* ---------------- Tab 5: Total W-2 & Form W-4 ---------------- */
+
+function getW4FacilitySplit(logged, goalSnap) {
+  const isPlan = state.taxViewSource === 'plan' && goalSnap;
+  let hcaGross = 0;
+  let vaShiftGross = 0;
+  const goalMode = state.settings.goal.mode || 'total_year';
+
+  for (const f of state.settings.facilities) {
+    let g = 0;
+    if (!isPlan) {
+      g = logged.byFacility[f.id]?.totalGross || 0;
+    } else {
+      const baseFacGross =
+        goalMode === 'remaining_after_completed'
+          ? logged.byFacility[f.id]?.completedGross || 0
+          : goalMode === 'remaining_after_all'
+            ? logged.byFacility[f.id]?.totalGross || 0
+            : 0;
+      g = baseFacGross + (Number(goalSnap.planCounts[f.id]) || 0) * f.hourlyRate * f.shiftHours;
+    }
+    if (f.id === 'va') vaShiftGross += g;
+    else hcaGross += g;
+  }
+
+  return { hcaGross, vaShiftGross };
+}
+
+function computeW4Snapshot(logged, goalSnap) {
+  const isPlan = state.taxViewSource === 'plan' && goalSnap;
+  const t = isPlan ? goalSnap.taxPlan : logged.taxAll;
+  const { hcaGross, vaShiftGross } = getW4FacilitySplit(logged, goalSnap);
+  const w4 = state.settings.w4 || {};
+  const extraVaW2 = Math.max(0, Number(state.settings.tax.extraVaW2) || 0);
+  const plan = calculateW4Plan({
+    taxResult: t,
+    hcaGross,
+    vaShiftGross,
+    extraVaW2,
+    w4,
+    taxYear: state.taxYear,
+  });
+  return { t, plan, isPlan };
+}
+
+function payFreqLabel(freq) {
+  const n = Number(freq) || 26;
+  if (n === 52) return 'weekly';
+  if (n === 24) return 'semi-monthly';
+  if (n === 12) return 'monthly';
+  return 'biweekly';
+}
+
+function renderW4SummaryInner(plan, t, goalSnap) {
+  const isPlan = state.taxViewSource === 'plan';
+  const targetNet = Number(state.settings.goal.targetNet) || 200000;
+  const isUnder = plan.annualGap > 1;
+  const hasOverrides =
+    plan.hca.override !== null || plan.va.override !== null || plan.shelby.override !== null;
+  const hcaFreqWord = payFreqLabel(plan.hca.payFreq);
+
+  const srcBadge = (obj) =>
+    obj.override !== null
+      ? `<span class="pill-ok" style="padding:1px 6px;font-size:10px;margin-left:4px;">Custom</span>`
+      : `<span style="font-size:10.5px;color:var(--ink-muted);margin-left:4px;">Pub 15-T est.</span>`;
+
+  return `
+    <div style="padding:14px 16px;border-radius:12px;border:1px solid ${isUnder ? 'color-mix(in srgb, #A36216 32%, transparent)' : 'color-mix(in srgb, var(--accent) 32%, transparent)'};background:${isUnder ? 'rgba(163,98,22,0.09)' : 'var(--accent-soft)'};margin-bottom:16px;">
+      <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:${isUnder ? '#A36216' : 'var(--accent-text)'};">
+        ${isUnder ? 'HCA Form W-4 · Step 4(c) Extra Withholding' : 'Estimated Federal Withholding Status'}
+      </div>
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:4px;">
+        <div class="tabular" style="font-size:28px;font-weight:800;letter-spacing:-0.03em;color:var(--ink);">
+          ${usd(plan.extraPerHcaPaycheck)}<span style="font-size:13.5px;font-weight:600;color:var(--ink-muted);"> / paycheck</span>
+        </div>
+        ${
+          isUnder
+            ? `<button type="button" class="btn btn-sm" id="btn-copy-w4" data-copy-val="${plan.extraPerHcaPaycheck}">${ICONS.copy} Copy</button>`
+            : ''
+        }
+      </div>
+      <p style="font-size:12.5px;color:var(--ink-secondary);margin:4px 0 0;line-height:1.4;">
+        ${
+          isUnder
+            ? `Put <strong>${usd(plan.extraPerHcaPaycheck)}</strong> on line <strong>4(c)</strong> of your HCA W-4 across <strong>${plan.hca.remainingPaychecks}</strong> remaining ${hcaFreqWord} paychecks to cover the <strong>${usd(plan.annualGap)}</strong> annual federal gap.`
+            : `Your combined W-2 withholding is on track to exceed your joint federal tax by ~<strong>${usd(Math.abs(plan.annualGap))}</strong> (leave Step 4(c) at <strong>$0</strong>).`
+        }
+      </p>
+      ${
+        isPlan
+          ? `<div style="margin-top:8px;font-size:11.5px;font-weight:700;color:var(--accent-text);">Based on Goal Plan: ${usd(targetNet)} net${goalSnap ? ` · ${goalSnap.planTotalShifts} shifts` : ''}</div>`
+          : `<div style="margin-top:8px;font-size:11.5px;color:var(--ink-muted);">Based on logged shifts only — switch to <strong>Goal Plan</strong> above for full-year W-4 planning.</div>`
+      }
+    </div>
+
+    <div class="ledger-rows">
+      <div class="ledger-row">
+        <span class="ledger-label">Total W-2 Gross Income<span class="ledger-sub">HCA ${usd(plan.hca.gross)} · VA ${usd(plan.va.gross)} · Shelby ${usd(plan.shelby.gross)}</span></span>
+        <span class="ledger-val">${usd(plan.totalW2Gross)}</span>
+      </div>
+      ${
+        plan.nonW2Income > 0
+          ? `<div class="ledger-row">
+               <span class="ledger-label">+ Non-W-2 Income<span class="ledger-sub">Dividends + Interest / STCG ($0 payroll withheld)</span></span>
+               <span class="ledger-val">${usd(plan.nonW2Income)}</span>
+             </div>`
+          : ''
+      }
+      ${
+        plan.totalPreTax > 0
+          ? `<div class="ledger-row">
+               <span class="ledger-label">− Pre-Tax W-2 Deductions<span class="ledger-sub">Yours ${usd(plan.hca.preTax + plan.va.preTax)} · Shelby ${usd(plan.shelby.preTax)}</span></span>
+               <span class="ledger-val">−${usd(plan.totalPreTax)}</span>
+             </div>`
+          : ''
+      }
+      <div class="ledger-row" style="border-top:1px dashed var(--border);padding-top:10px;margin-top:4px;">
+        <span class="ledger-label">Joint Federal Income Tax<span class="ledger-sub">After ${usd(t.creditsApplied)} credits${t.qualifiedDividends > 0 ? ` · incl. ${usd(t.qualifiedDivTax)} qual. div.` : ''}</span></span>
+        <span class="ledger-val">${usd(t.federalTax)}</span>
+      </div>
+      ${
+        t.niitTax > 0
+          ? `<div class="ledger-row">
+               <span class="ledger-label">+ NIIT (3.8% &gt; $250k MAGI)</span>
+               <span class="ledger-val">${usd(t.niitTax)}</span>
+             </div>`
+          : ''
+      }
+      ${
+        plan.addlMedicareShortfall > 1
+          ? `<div class="ledger-row">
+               <span class="ledger-label">+ Add’l Medicare Shortfall (0.9%)<span class="ledger-sub">Each employer only withholds above $200k individually</span></span>
+               <span class="ledger-val">${usd(plan.addlMedicareShortfall)}</span>
+             </div>`
+          : ''
+      }
+      <div class="ledger-row" style="font-weight:700;">
+        <span class="ledger-label">Total Federal Tax Needed</span>
+        <span class="ledger-val">${usd(plan.totalJointFedNeeded)}</span>
+      </div>
+      <div class="ledger-row">
+        <span class="ledger-label">− HCA Withheld ${srcBadge(plan.hca)}</span>
+        <span class="ledger-val">−${usd(plan.hca.withheld)}</span>
+      </div>
+      <div class="ledger-row">
+        <span class="ledger-label">− VA Withheld ${srcBadge(plan.va)}</span>
+        <span class="ledger-val">−${usd(plan.va.withheld)}</span>
+      </div>
+      <div class="ledger-row">
+        <span class="ledger-label">− Shelby Withheld ${srcBadge(plan.shelby)}</span>
+        <span class="ledger-val">−${usd(plan.shelby.withheld)}</span>
+      </div>
+      <div class="ledger-row total">
+        <span class="ledger-label">${plan.annualGap > 0 ? 'Annual Tax Gap to Cover' : 'Est. Federal Refund'}</span>
+        <span class="ledger-val" style="color:${plan.annualGap > 1 ? '#A36216' : 'var(--accent-text)'};">${plan.annualGap > 0 ? usd(plan.annualGap) : `+${usd(Math.abs(plan.annualGap))}`}</span>
+      </div>
+    </div>
+
+    ${
+      plan.excessSsCredit > 1
+        ? `<div class="notice info" style="margin-top:14px;margin-bottom:0;font-size:12px;">
+             <span><strong>Separate bonus refund:</strong> Multiple W-2 EINs may over-withhold ~<strong>${usd(plan.excessSsCredit)}</strong> in Social Security tax (claimed on Form 1040 Schedule 3). That is separate from federal Box 2 income tax withholding above.</span>
+           </div>`
+        : ''
+    }
+
+    ${
+      hasOverrides
+        ? `<div style="margin-top:12px;text-align:right;">
+             <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-w4-overrides">Reset Custom Overrides to Auto</button>
+           </div>`
+        : ''
+    }
+  `;
+}
+
+function renderW4Tab(logged, goalSnap) {
+  const { t, plan, isPlan } = computeW4Snapshot(logged, goalSnap);
+  const tax = state.settings.tax;
+  const w4 = state.settings.w4 || {};
+  const isUnder = plan.annualGap > 1;
+  const freqOptions = (selected) => `
+    <option value="26" ${Number(selected) === 26 ? 'selected' : ''}>Biweekly (26/yr)</option>
+    <option value="24" ${Number(selected) === 24 ? 'selected' : ''}>Semi-monthly (24/yr)</option>
+    <option value="12" ${Number(selected) === 12 ? 'selected' : ''}>Monthly (12/yr)</option>
+    <option value="52" ${Number(selected) === 52 ? 'selected' : ''}>Weekly (52/yr)</option>
+  `;
+  const filingOptions = (selected) => `
+    <option value="mfj" ${selected !== 'single' ? 'selected' : ''}>MFJ (standard)</option>
+    <option value="single" ${selected === 'single' ? 'selected' : ''}>Single / Step 2(c) checked</option>
+  `;
+
+  return `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">${state.taxYear} Total W-2 &amp; Form W-4 Planner</h1>
+        <p class="page-subtitle">Combine HCA, VA Fee Basis (through resignation), and Shelby’s W-2 to calculate the exact extra federal withholding to put on your HCA Form W-4, Step 4(c).</p>
+      </div>
+      <div class="head-actions">
+        <div class="segmented" role="group" aria-label="W-2 income source">
+          <button type="button" class="seg-btn ${!isPlan ? 'active' : ''}" data-tax-src="logged">Logged</button>
+          <button type="button" class="seg-btn ${isPlan ? 'active' : ''}" data-tax-src="plan">Goal Plan</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="kpi-strip" style="margin-bottom:20px;">
+      <div class="kpi-card">
+        <div class="kpi-label">Total Household W-2 Gross</div>
+        <div class="kpi-value tabular" id="w4-kpi-gross">${usd(plan.totalW2Gross)}</div>
+        <div class="kpi-sub" id="w4-kpi-taxable">Box 1 taxable: ${usd(plan.totalW2Taxable)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Joint Fed. Tax Needed</div>
+        <div class="kpi-value tabular" id="w4-kpi-needed">${usd(plan.totalJointFedNeeded)}</div>
+        <div class="kpi-sub" id="w4-kpi-needed-sub">${plan.addlMedicareShortfall > 1 ? `Incl. ${usd(plan.addlMedicareShortfall)} Add’l Med. gap` : 'Income tax + NIIT'}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Est. / Actual Withheld</div>
+        <div class="kpi-value tabular" id="w4-kpi-withheld">${usd(plan.totalFedWithheld)}</div>
+        <div class="kpi-sub">HCA + VA + Shelby</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Put on HCA W-4 Step 4(c)</div>
+        <div class="kpi-value tabular" id="w4-kpi-step4c" style="color:${isUnder ? '#A36216' : 'var(--accent-text)'};">${usd(plan.extraPerHcaPaycheck)}<span style="font-size:13px;font-weight:600;">/chk</span></div>
+        <div class="kpi-sub" id="w4-kpi-step4c-sub">${isUnder ? `Covers ${usd(plan.annualGap)} shortfall` : 'On track — no extra needed'}</div>
+      </div>
+    </div>
+
+    <div class="settings-grid">
+      <div style="display:flex;flex-direction:column;gap:20px;">
+        <!-- HCA W-2 -->
+        <section class="surface card-pad">
+          <div class="card-title-row" style="margin-bottom:10px;">
+            <div>
+              <h2 class="card-title" style="margin-bottom:2px;">1. HCA W-2 (Oviedo + Osceola)</h2>
+              <p class="card-desc">Highest-paying ongoing job — extra Step 4(c) withholding goes here.</p>
+            </div>
+            <span class="pill-ok">Primary W-2</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>Est. Gross W-2 <span class="field-hint">${isPlan ? 'Goal Plan' : 'Logged'}</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="text" class="input tabular" id="w4-hca-gross-disp" value="${Math.round(plan.hca.gross).toLocaleString()}" disabled /></div>
+            </div>
+            <div class="field">
+              <label>Pre-Tax Deductions <span class="field-hint">401k / HSA / Health</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="text" class="input tabular" id="w4-hca-pre-disp" value="${Math.round(plan.hca.preTax).toLocaleString()}" disabled /></div>
+            </div>
+            <div class="field">
+              <label for="w4-hca-filing">Current HCA W-4 Setting</label>
+              <select id="w4-hca-filing" class="select" data-w4-field="hcaFiling">${filingOptions(w4.hcaFiling)}</select>
+            </div>
+            <div class="field">
+              <label for="w4-hca-freq">Pay Frequency</label>
+              <select id="w4-hca-freq" class="select" data-w4-field="hcaPayFreq">${freqOptions(w4.hcaPayFreq)}</select>
+            </div>
+            <div class="field">
+              <label for="w4-hca-rem">Remaining HCA Paychecks <span class="field-hint">This year</span></label>
+              <input type="number" id="w4-hca-rem" class="input tabular" min="1" max="52" step="1" data-w4-field="hcaRemainingPaychecks" value="${plan.hca.remainingPaychecks}" />
+            </div>
+            <div class="field">
+              <label for="w4-hca-ovr">Box 2 Withheld Override <span class="field-hint">Optional ($)</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-hca-ovr" class="input tabular" min="0" step="100" data-w4-override="hcaWithheldOverride" placeholder="Auto: ${Math.round(plan.hca.autoWithheld).toLocaleString()}" value="${plan.hca.override !== null ? plan.hca.override : ''}" /></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VA W-2 -->
+        <section class="surface card-pad">
+          <div class="card-title-row" style="margin-bottom:10px;">
+            <div>
+              <h2 class="card-title" style="margin-bottom:2px;">2. VA Fee Basis W-2</h2>
+              <p class="card-desc">Part-year W-2 through resignation (e.g. Feb 20), plus any final payout or accrued leave W-2 pay.</p>
+            </div>
+            <span class="pill-pending">Part-Year W-2</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>VA Shift Gross <span class="field-hint">${isPlan ? 'Goal Plan' : 'Logged'}</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="text" class="input tabular" id="w4-va-shift-disp" value="${Math.round(plan.va.shiftGross).toLocaleString()}" disabled /></div>
+            </div>
+            <div class="field">
+              <label for="w4-va-extra" title="Use for any additional VA W-2 earnings not logged as shifts (e.g. final pay, salaried pay before resigning Feb 20, or accrued leave payout). Counted in all tax totals and excess SS calculation.">Other VA W-2 / Final Payout <span class="field-hint">Optional</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-va-extra" class="input tabular" min="0" step="250" data-w4-tax-field="extraVaW2" value="${tax.extraVaW2 || 0}" /></div>
+            </div>
+            <div class="field">
+              <label for="w4-va-filing">VA W-4 Setting</label>
+              <select id="w4-va-filing" class="select" data-w4-field="vaFiling">${filingOptions(w4.vaFiling)}</select>
+            </div>
+            <div class="field">
+              <label for="w4-va-freq">Pay Frequency</label>
+              <select id="w4-va-freq" class="select" data-w4-field="vaPayFreq">${freqOptions(w4.vaPayFreq)}</select>
+            </div>
+            <div class="field">
+              <label for="w4-va-checks">VA Paychecks Received <span class="field-hint">e.g. 4 through Feb 20</span></label>
+              <input type="number" id="w4-va-checks" class="input tabular" min="1" max="52" step="1" data-w4-field="vaPaychecks" value="${plan.va.paychecks}" />
+            </div>
+            <div class="field">
+              <label for="w4-va-ovr">VA Box 2 Withheld Override <span class="field-hint">Paystub / W-2 ($)</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-va-ovr" class="input tabular" min="0" step="100" data-w4-override="vaWithheldOverride" placeholder="Auto: ${Math.round(plan.va.autoWithheld).toLocaleString()}" value="${plan.va.override !== null ? plan.va.override : ''}" /></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Shelby W-2 -->
+        <section class="surface card-pad">
+          <div class="card-title-row" style="margin-bottom:10px;">
+            <div>
+              <h2 class="card-title" style="margin-bottom:2px;">3. ${esc(w4.shelbyLabel || 'Shelby (Spouse)')} W-2</h2>
+              <p class="card-desc">Synced directly with Spouse Gross &amp; Pre-Tax Deductions on Tax &amp; Deductions.</p>
+            </div>
+            <span class="pill-ok">Spouse W-2</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="w4-shelby-gross">Annual Gross W-2</label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-shelby-gross" class="input tabular" min="0" step="1000" data-w4-tax-field="spouseGrossW2" value="${tax.spouseGrossW2 || 0}" /></div>
+            </div>
+            <div class="field">
+              <label for="w4-shelby-pre">Pre-Tax Deductions <span class="field-hint">401k / HSA / Health</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-shelby-pre" class="input tabular" min="0" step="500" data-w4-tax-field="spousePreTax" value="${tax.spousePreTax || 0}" /></div>
+            </div>
+            <div class="field">
+              <label for="w4-shelby-filing">Shelby’s W-4 Setting</label>
+              <select id="w4-shelby-filing" class="select" data-w4-field="shelbyFiling">${filingOptions(w4.shelbyFiling)}</select>
+            </div>
+            <div class="field">
+              <label for="w4-shelby-freq">Pay Frequency</label>
+              <select id="w4-shelby-freq" class="select" data-w4-field="shelbyPayFreq">${freqOptions(w4.shelbyPayFreq)}</select>
+            </div>
+            <div class="field full">
+              <label for="w4-shelby-ovr">Shelby’s Box 2 Withheld Override <span class="field-hint">Optional — leave blank for Pub 15-T auto-est.</span></label>
+              <div class="input-money"><span class="prefix">$</span><input type="number" id="w4-shelby-ovr" class="input tabular" min="0" step="100" data-w4-override="shelbyWithheldOverride" placeholder="Auto: ${Math.round(plan.shelby.autoWithheld).toLocaleString()}" value="${plan.shelby.override !== null ? plan.shelby.override : ''}" /></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Non-W-2 & Credits Snapshot -->
+        <section class="surface card-pad">
+          <div class="card-title-row" style="margin-bottom:8px;">
+            <div>
+              <h2 class="card-title" style="margin-bottom:2px;">4. Non-W-2 Income, Deductions &amp; Credits</h2>
+              <p class="card-desc">Included automatically in your joint tax total above (no payroll withholding).</p>
+            </div>
+            <button type="button" class="btn btn-sm" data-jump-tab="taxes">Edit in Tax &amp; Deductions</button>
+          </div>
+          <div class="ledger-rows">
+            <div class="ledger-row">
+              <span class="ledger-label">Brokerage Dividends (1099-DIV)<span class="ledger-sub">Qualified ${usd(t.qualifiedDividends)} · Non-qual. ${usd(t.nonQualifiedDividends)}</span></span>
+              <span class="ledger-val">${usd(t.totalDividends)}</span>
+            </div>
+            <div class="ledger-row">
+              <span class="ledger-label">Other Ordinary Income (Interest / STCG)</span>
+              <span class="ledger-val">${usd(t.otherIncome)}</span>
+            </div>
+            <div class="ledger-row">
+              <span class="ledger-label">${t.useStandardDeduction ? 'Standard Deduction (MFJ)' : 'Itemized Deduction'}</span>
+              <span class="ledger-val">−${usd(t.standardOrItemized)}</span>
+            </div>
+            <div class="ledger-row" style="border-bottom:none;">
+              <span class="ledger-label">Child Tax Credit + Other Credits</span>
+              <span class="ledger-val" style="color:var(--accent-text);">−${usd(t.creditsApplied)}</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="sticky-summary" style="display:flex;flex-direction:column;gap:20px;">
+        <section class="surface card-pad" id="w4-summary-card">
+          ${renderW4SummaryInner(plan, t, goalSnap)}
+        </section>
+      </div>
+    </div>
+  `;
+}
+
 /* ---------------- Modals ---------------- */
 
 function renderModal() {
@@ -2632,6 +3020,118 @@ function bindEvents(logged, goalSnap) {
     scheduleSaveSettings();
     toast(e.target.checked ? 'Grouped Oviedo & Osceola under 1 W-2 EIN' : 'Split Oviedo & Osceola into separate W-2 EINs');
     render();
+  });
+
+  // Total W-2 & Form W-4 Planner controls
+  const bindW4SummaryButtons = () => {
+    document.getElementById('btn-copy-w4')?.addEventListener('click', async (e) => {
+      const val = e.currentTarget.dataset.copyVal || '0';
+      try {
+        await navigator.clipboard.writeText(val);
+        toast(`Copied $${val} for HCA W-4 Step 4(c)`);
+      } catch {
+        toast(`Step 4(c) amount: $${val} per paycheck`);
+      }
+    });
+    document.getElementById('btn-clear-w4-overrides')?.addEventListener('click', () => {
+      state.settings.w4 = state.settings.w4 || {};
+      state.settings.w4.hcaWithheldOverride = null;
+      state.settings.w4.vaWithheldOverride = null;
+      state.settings.w4.shelbyWithheldOverride = null;
+      scheduleSaveSettings();
+      toast('Reset Box 2 overrides to IRS Pub 15-T auto-estimates');
+      render();
+    });
+  };
+
+  const syncW4UI = () => {
+    const updatedStats = computeLoggedStats();
+    const updatedGoal = state.taxViewSource === 'plan' ? computeGoalSnapshot(updatedStats) : null;
+    const { t, plan } = computeW4Snapshot(updatedStats, updatedGoal);
+    const isUnder = plan.annualGap > 1;
+
+    const elGross = document.getElementById('w4-kpi-gross');
+    if (elGross) elGross.textContent = usd(plan.totalW2Gross);
+    const elTaxable = document.getElementById('w4-kpi-taxable');
+    if (elTaxable) elTaxable.textContent = `Box 1 taxable: ${usd(plan.totalW2Taxable)}`;
+    const elNeeded = document.getElementById('w4-kpi-needed');
+    if (elNeeded) elNeeded.textContent = usd(plan.totalJointFedNeeded);
+    const elNeededSub = document.getElementById('w4-kpi-needed-sub');
+    if (elNeededSub) {
+      elNeededSub.textContent =
+        plan.addlMedicareShortfall > 1
+          ? `Incl. ${usd(plan.addlMedicareShortfall)} Add’l Med. gap`
+          : 'Income tax + NIIT';
+    }
+    const elWithheld = document.getElementById('w4-kpi-withheld');
+    if (elWithheld) elWithheld.textContent = usd(plan.totalFedWithheld);
+    const elStep = document.getElementById('w4-kpi-step4c');
+    if (elStep) {
+      elStep.style.color = isUnder ? '#A36216' : 'var(--accent-text)';
+      elStep.innerHTML = `${usd(plan.extraPerHcaPaycheck)}<span style="font-size:13px;font-weight:600;">/chk</span>`;
+    }
+    const elStepSub = document.getElementById('w4-kpi-step4c-sub');
+    if (elStepSub) {
+      elStepSub.textContent = isUnder
+        ? `Covers ${usd(plan.annualGap)} shortfall`
+        : 'On track — no extra needed';
+    }
+    const hcaOvr = document.getElementById('w4-hca-ovr');
+    if (hcaOvr) hcaOvr.placeholder = `Auto: ${Math.round(plan.hca.autoWithheld).toLocaleString()}`;
+    const vaOvr = document.getElementById('w4-va-ovr');
+    if (vaOvr) vaOvr.placeholder = `Auto: ${Math.round(plan.va.autoWithheld).toLocaleString()}`;
+    const shelbyOvr = document.getElementById('w4-shelby-ovr');
+    if (shelbyOvr) shelbyOvr.placeholder = `Auto: ${Math.round(plan.shelby.autoWithheld).toLocaleString()}`;
+
+    const hcaGrossDisp = document.getElementById('w4-hca-gross-disp');
+    if (hcaGrossDisp) hcaGrossDisp.value = Math.round(plan.hca.gross).toLocaleString();
+    const hcaPreDisp = document.getElementById('w4-hca-pre-disp');
+    if (hcaPreDisp) hcaPreDisp.value = Math.round(plan.hca.preTax).toLocaleString();
+    const vaShiftDisp = document.getElementById('w4-va-shift-disp');
+    if (vaShiftDisp) vaShiftDisp.value = Math.round(plan.va.shiftGross).toLocaleString();
+
+    const summary = document.getElementById('w4-summary-card');
+    if (summary) {
+      summary.innerHTML = renderW4SummaryInner(plan, t, updatedGoal);
+      bindW4SummaryButtons();
+    }
+  };
+
+  bindW4SummaryButtons();
+
+  document.querySelectorAll('[data-w4-field]').forEach((el) => {
+    const evt = el.tagName === 'SELECT' ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      state.settings.w4 = state.settings.w4 || {};
+      const field = el.dataset.w4Field;
+      if (field.endsWith('Filing')) {
+        state.settings.w4[field] = el.value === 'single' ? 'single' : 'mfj';
+      } else {
+        state.settings.w4[field] = Math.max(1, Math.min(52, Math.round(Number(el.value) || 26)));
+      }
+      scheduleSaveSettings();
+      syncW4UI();
+    });
+  });
+
+  document.querySelectorAll('[data-w4-override]').forEach((el) => {
+    el.addEventListener('input', () => {
+      state.settings.w4 = state.settings.w4 || {};
+      const field = el.dataset.w4Override;
+      const raw = el.value.trim();
+      state.settings.w4[field] = raw === '' ? null : Math.max(0, Number(raw) || 0);
+      scheduleSaveSettings();
+      syncW4UI();
+    });
+  });
+
+  document.querySelectorAll('[data-w4-tax-field]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const field = el.dataset.w4TaxField;
+      state.settings.tax[field] = Math.max(0, Number(el.value) || 0);
+      scheduleSaveSettings();
+      syncW4UI();
+    });
   });
 
   document.querySelectorAll('[data-fac-name]').forEach((inp) => {

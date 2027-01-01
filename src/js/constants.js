@@ -61,6 +61,22 @@ export const DEFAULT_TAX_SETTINGS = {
   taxCredits: 0, // Additional other federal tax credits ($)
   additionalWithholding: 0, // Extra annual Form W-4 Step 4(c) withholding (informational cash check)
   oviedoOsceolaSameEin: true, // Oviedo & Osceola share the same W-2 employer EIN (different facility rates)
+  extraVaW2: 0, // Optional additional VA W-2 pay / accrued leave / final payout not in Shift Log ($)
+};
+
+export const DEFAULT_W4_SETTINGS = {
+  hcaFiling: 'mfj', // 'mfj' | 'single' (Step 2c multiple jobs)
+  hcaPayFreq: 26, // 26 biweekly | 24 semi-monthly | 12 monthly | 52 weekly
+  hcaRemainingPaychecks: 26,
+  hcaWithheldOverride: null, // Optional exact/projected Box 2 ($)
+  vaFiling: 'mfj',
+  vaPayFreq: 26,
+  vaPaychecks: 4, // Part-year default (~Jan 1 – Feb 20 biweekly)
+  vaWithheldOverride: null,
+  shelbyFiling: 'mfj',
+  shelbyPayFreq: 26,
+  shelbyWithheldOverride: null,
+  shelbyLabel: 'Shelby (Spouse)',
 };
 
 export const DEFAULT_GOAL_SETTINGS = {
@@ -85,6 +101,7 @@ export function createDefaultSettings(taxYear) {
       planShifts: { ...DEFAULT_GOAL_SETTINGS.planShifts },
       lockedIds: [],
     },
+    w4: { ...DEFAULT_W4_SETTINGS },
   };
 }
 
